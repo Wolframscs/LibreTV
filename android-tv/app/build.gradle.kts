@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val defaultServerUrl: String = (project.findProperty("serverUrl") as String? ?: "").trim()
+val defaultServerUrl: String = (project.findProperty("serverUrl") as String? ?: "http://192.168.1.5:8080").trim().ifEmpty { "http://192.168.1.5:8080" }
 val escapedServerUrl: String = defaultServerUrl
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")

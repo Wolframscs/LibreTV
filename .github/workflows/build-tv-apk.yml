@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       server_url:
-        description: '默认局域网服务器地址（例如 http://192.168.1.100:8080，留空则首次在投影仪内填写）'
+        description: '默认局域网服务器地址（例如 http://192.168.1.5:8080，留空则使用默认地址）'
         required: false
-        default: ''
+        default: 'http://192.168.1.5:8080'
         type: string
   push:
     paths:
@@ -35,7 +35,7 @@ jobs:
       - name: Build Android TV APK
         working-directory: android-tv
         env:
-          SERVER_URL: ${{ inputs.server_url }}
+          SERVER_URL: ${{ inputs.server_url || 'http://192.168.1.5:8080' }}
         run: gradle assembleRelease "-PserverUrl=${SERVER_URL}" --no-daemon
 
       - name: Rename APK
