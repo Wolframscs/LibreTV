@@ -6,6 +6,8 @@ import Hls, { type HlsConfig } from 'hls.js';
 
 import { PlaybackRecovery, describeHlsError } from '@/lib/playback-recovery';
 import { createHlsLoader } from '@/lib/hls-loader';
+import { buildQualityOptions, pickHighestQualityLevel } from '@/lib/hls-quality';
+import { qualityLabel } from '@/lib/quality';
 import {
   getVideoPrefetcher,
   getNextEpisodePrefetcher,
@@ -209,6 +211,62 @@ export function PlayerShell({
     setHint(text);
     if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
     hintTimerRef.current = setTimeout(() => setHint(''), 2500);
+  };
+
+  /** 同步播放器控制栏上的「清晰度」按钮与下拉列表 */
+  const syncQualityControl = (
+    label: string,
+    options?: ReturnType<typeof buildQualityOptions>
+  ) => {
+    const art = artRef.current;
+    if (!art?.controls?.update) return;
+    const hasMulti = !!options && options.length > 0;
+    art.controls.update({
+      name: 'quality-selector',
+      index: 15,
+      position: 'right',
+      html: `<span style="font-size:13px;padding:0 6px;">${label}</span>`,
+      tooltip: hasMulti ? '切换清晰度（默认最高）' : '当前清晰度',
+      selector: hasMulti
+        ? options.map((opt) => ({
+            html: opt.label,
+            default: opt.default,
+            levelIndex: opt.levelIndex,
+          }))
+        : [
+            {
+              html: `${label}（当前源单一画质）`,
+              default: true,
+              action: 'noop',
+            },
+            {
+              html: '换源寻找更高画质 →',
+              default: false,
+              action: 'switch-source',
+            },
+          ],
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      onSelect: (item: any) => {
+        if (item.action === 'switch-source') {
+          if (art.fullscreen) art.fullscreen = false;
+          if (art.fullscreenWeb) art.fullscreenWeb = false;
+          propsRef.current.onRequestSwitchSource?.('manual');
+          return `<span style="font-size:13px;padding:0 6px;">${label}</span>`;
+        }
+        if (item.action === 'noop') {
+          showHint('当前源仅提供单一清晰度，可点击「换源」切换更高画质');
+          return `<span style="font-size:13px;padding:0 6px;">${label}</span>`;
+        }
+        const hls = hlsRef.current;
+        if (hls && typeof item.levelIndex === 'number') {
+          hls.currentLevel = item.levelIndex;
+          hls.nextLevel = item.levelIndex;
+          hls.loadLevel = item.levelIndex;
+          showHint(`已切换清晰度：${item.html}`);
+        }
+        return `<span style="font-size:13px;padding:0 6px;">${item.html}</span>`;
+      },
+    });
   };
 
   // 片段缓存开启时调大 hls.js 自身缓冲，缓冲之外的空窗由预取器补齐
@@ -423,6 +481,7 @@ export function PlayerShell({
     const triggerRestore = attachRestoreListeners(video, mediaUrl);
 
     if (isNativeMediaUrl(mediaUrl)) {
+      syncQualityControl('画质');
       video.src = mediaUrl;
       video.load();
       video.play().catch(() => {});
@@ -441,8 +500,37 @@ export function PlayerShell({
         .map((level) => level.height)
         .filter((h): h is number => typeof h === 'number' && h > 0);
       if (heights.length > 0) reportQuality(Math.max(...heights));
+
+      // 默认选择最高清晰度并更新控制栏清晰度选择器
+      if (hls.levels.length > 1) {
+        const bestIndex = pickHighestQualityLevel(hls.levels);
+        if (bestIndex >= 0) {
+          hls.currentLevel = bestIndex;
+          hls.nextLevel = bestIndex;
+          hls.loadLevel = bestIndex;
+        }
+        const options = buildQualityOptions(hls.levels, bestIndex);
+        const activeOption = options.find((o) => o.default) ?? options[0];
+        syncQualityControl(activeOption?.label ?? '画质', options);
+      } else if (hls.levels.length === 1) {
+        const singleLabel = qualityLabel(hls.levels[0]?.height) ?? '画质';
+        syncQualityControl(singleLabel);
+      } else {
+        syncQualityControl('画质');
+      }
+
       // 进度恢复复用媒体事件那套：duration 未就绪时不消费标记，挂事件重试
       triggerRestore();
+    });
+    // 自动 ABR 切档时同步刷新按钮显示
+    hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
+      if (hls.levels.length > 1 && hls.autoLevelEnabled) {
+        const switchedLabel = qualityLabel(hls.levels[data.level]?.height);
+        if (switchedLabel) {
+          const options = buildQualityOptions(hls.levels, -1);
+          syncQualityControl(`自动·${switchedLabel}`, options);
+        }
+      }
     });
     // 播放链路恢复（FRAG_LOADED / MANIFEST_PARSED）：静默窗外清零连续失败计数
     hls.on(Hls.Events.FRAG_LOADED, () => recoveryRef.current?.markHealthy());
@@ -527,6 +615,7 @@ export function PlayerShell({
     getVideoPrefetcher().stop();
     setError('');
     setShowPoster(true);
+    syncQualityControl('画质');
     const art = artRef.current;
     if (!art) return;
     setupHls(art.video, targetUrl, true);
@@ -603,6 +692,28 @@ export function PlayerShell({
           tooltip: '下一集 (Alt+→)',
           click: () => {
             if (propsRef.current.hasNextEpisode) propsRef.current.onNextEpisode?.();
+          },
+        },
+        {
+          name: 'switch-source',
+          index: 14,
+          position: 'right',
+          html: '<span style="font-size:13px;padding:0 6px;">换源</span>',
+          tooltip: '切换视频源',
+          click: () => {
+            if (artRef.current?.fullscreen) artRef.current.fullscreen = false;
+            if (artRef.current?.fullscreenWeb) artRef.current.fullscreenWeb = false;
+            propsRef.current.onRequestSwitchSource?.('manual');
+          },
+        },
+        {
+          name: 'quality-selector',
+          index: 15,
+          position: 'right',
+          html: '<span style="font-size:13px;padding:0 6px;">画质</span>',
+          tooltip: '清晰度',
+          click: () => {
+            showHint('正在读取清晰度信息...');
           },
         },
       ],
@@ -699,7 +810,14 @@ export function PlayerShell({
      */
     const reportVideoHeight = () => {
       const height = art.video?.videoHeight;
-      if (typeof height === 'number' && height > 0) reportQuality(height);
+      if (typeof height === 'number' && height > 0) {
+        reportQuality(height);
+        // 单码率或直链源没有多档列表，解码后将真实分辨率同步到控制栏
+        if (!hlsRef.current || hlsRef.current.levels.length <= 1) {
+          const detected = qualityLabel(height);
+          if (detected) syncQualityControl(detected);
+        }
+      }
     };
     art.on('video:loadedmetadata', reportVideoHeight);
     art.on('video:canplay', reportVideoHeight);

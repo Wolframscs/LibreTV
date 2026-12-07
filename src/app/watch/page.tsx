@@ -354,6 +354,7 @@ function WatchContent() {
                   hasNextEpisode={episodes.length > 0 && currentIndex < episodes.length - 1}
                   onPrevEpisode={() => goEpisode(currentIndex - 1)}
                   onNextEpisode={() => goEpisode(currentIndex + 1)}
+                  onRequestSwitchSource={() => setSwitchOpen(true)}
                   onQuality={(height) => {
                     // 播放实测是最权威的画质来源，回写后搜索列表里该「源 + 影片」直接显示
                     if (!sourceKey || !vodId) return;
@@ -390,6 +391,12 @@ function WatchContent() {
                 onClick={() => goEpisode(currentIndex + 1)}
               >
                 下一集
+              </button>
+              <button
+                className="btn-ghost btn-sm"
+                onClick={() => setSwitchOpen(true)}
+              >
+                换源
               </button>
               <button
                 className={cn('btn-ghost btn-sm', skipPanelOpen && 'bg-chip text-content')}

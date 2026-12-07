@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.LibreTV" parent="android:Theme.DeviceDefault.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">#FF09090B</item>
+        <item name="android:colorBackground">#FF09090B</item>
+    </style>
+</resources>

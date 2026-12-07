@@ -7,6 +7,7 @@ import { Spinner } from './states';
 import { prefersTouchPointer } from '@/lib/touch-pointer';
 import { ART_DEFAULT_CONTROL_HIDE_MS, TOUCH_CONTROL_HIDE_MS } from '@/lib/control-hide';
 import { attachVolumeBoost, type VolumeBoostHandle } from '@/lib/volume-boost';
+import { pickHighestQualityLevel } from '@/lib/hls-quality';
 
 /**
  * 直播播放器：与点播 player-shell 完全独立。
@@ -179,6 +180,14 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, volumeBoo
           const support = video.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"');
           if (!support) {
             showHint('该频道为 H.265 编码，当前浏览器可能无法解码，建议用 Edge/Safari');
+          }
+        }
+        if (hls.levels.length > 1) {
+          const bestIndex = pickHighestQualityLevel(hls.levels);
+          if (bestIndex >= 0) {
+            hls.currentLevel = bestIndex;
+            hls.nextLevel = bestIndex;
+            hls.loadLevel = bestIndex;
           }
         }
         video.play().catch(() => {});
