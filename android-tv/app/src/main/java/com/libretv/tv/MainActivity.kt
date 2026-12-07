@@ -49,50 +49,63 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // 观影期间保持投影仪常亮
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        applyImmersiveFullscreen()
+        try {
+            // 观影期间保持投影仪常亮
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#09090B"))
-        }
+            rootContainer = FrameLayout(this).apply {
+                setBackgroundColor(Color.parseColor("#09090B"))
+            }
 
-        webView = createWebView()
-        fullscreenContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-            visibility = View.GONE
-        }
-        errorOverlay = createErrorOverlay()
+            webView = createWebView()
+            fullscreenContainer = FrameLayout(this).apply {
+                setBackgroundColor(Color.BLACK)
+                visibility = View.GONE
+            }
+            errorOverlay = createErrorOverlay()
 
-        rootContainer.addView(
-            webView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+            rootContainer.addView(
+                webView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
             )
-        )
-        rootContainer.addView(
-            fullscreenContainer,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+            rootContainer.addView(
+                fullscreenContainer,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
             )
-        )
-        rootContainer.addView(
-            errorOverlay,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+            rootContainer.addView(
+                errorOverlay,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
             )
-        )
 
-        setContentView(rootContainer)
+            setContentView(rootContainer)
+            // 必须在 setContentView 之后再设置沉浸式全屏，否则 Android 11+ 部分机型调用 insetsController 会闪退
+            rootContainer.post { applyImmersiveFullscreen() }
 
-        val savedUrl = getServerUrl()
-        if (savedUrl.isBlank()) {
-            showServerUrlDialog(firstLaunch = true)
-        } else {
-            loadServerUrl(savedUrl)
+            val savedUrl = getServerUrl()
+            if (savedUrl.isBlank()) {
+                showServerUrlDialog(firstLaunch = true)
+            } else {
+                loadServerUrl(savedUrl)
+            }
+        } catch (t: Throwable) {
+            // 兜底展示异常信息，避免在特殊 ROM 上直接无提示闪退
+            val errorView = TextView(this).apply {
+                setBackgroundColor(Color.parseColor("#09090B"))
+                setTextColor(Color.WHITE)
+                setPadding(48, 48, 48, 48)
+                textSize = 14f
+                text = "LibreTV 启动异常：\n${t.javaClass.name}: ${t.message}\n\n${t.stackTraceToString().take(1500)}"
+            }
+            setContentView(errorView)
         }
     }
 
@@ -353,6 +366,7 @@ class MainActivity : Activity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (!::webView.isInitialized) return super.onKeyDown(keyCode, event)
         when (keyCode) {
             KeyEvent.KEYCODE_MENU,
             KeyEvent.KEYCODE_SETTINGS,
@@ -394,37 +408,39 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun applyImmersiveFullscreen() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.insetsController?.let { controller ->
-                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-                controller.systemBarsBehavior =
-                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.let { controller ->
+                    controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    controller.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            } else {
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    )
             }
-        } else {
-            window.decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    or View.SYSTEM_UI_FLAG_FULLSCREEN
-                )
         }
     }
 
     override fun onPause() {
         super.onPause()
-        webView.onPause()
+        if (::webView.isInitialized) webView.onPause()
     }
 
     override fun onResume() {
         super.onResume()
-        webView.onResume()
+        if (::webView.isInitialized) webView.onResume()
     }
 
     override fun onDestroy() {
-        rootContainer.removeAllViews()
-        webView.destroy()
+        if (::rootContainer.isInitialized) rootContainer.removeAllViews()
+        if (::webView.isInitialized) webView.destroy()
         super.onDestroy()
     }
 }
