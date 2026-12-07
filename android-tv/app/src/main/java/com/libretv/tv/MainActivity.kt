@@ -4,9 +4,12 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
@@ -15,6 +18,8 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -34,13 +39,23 @@ class MainActivity : Activity() {
         private const val PREFS_NAME = "libretv_prefs"
         private const val KEY_SERVER_URL = "server_url"
         private const val EXIT_INTERVAL_MS = 2000L
+        private const val LOAD_TIMEOUT_MS = 15_000L
     }
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var loadingOverlay: LinearLayout
+    private lateinit var loadingStatusView: TextView
+    private lateinit var loadingKernelView: TextView
     private lateinit var errorOverlay: LinearLayout
     private lateinit var errorDetailView: TextView
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var loadTimeoutRunnable: Runnable? = null
+    private var pageLoadedOnce = false
+    private var lastJsError: String = ""
+    private var webViewKernelInfo: String = "未知"
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -50,7 +65,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         try {
-            // 观影期间保持投影仪常亮
+            // 观影期间保持屏幕常亮
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
             rootContainer = FrameLayout(this).apply {
@@ -58,10 +73,13 @@ class MainActivity : Activity() {
             }
 
             webView = createWebView()
+            webViewKernelInfo = extractKernelVersion(webView.settings.userAgentString)
+
             fullscreenContainer = FrameLayout(this).apply {
                 setBackgroundColor(Color.BLACK)
                 visibility = View.GONE
             }
+            loadingOverlay = createLoadingOverlay()
             errorOverlay = createErrorOverlay()
 
             rootContainer.addView(
@@ -73,6 +91,13 @@ class MainActivity : Activity() {
             )
             rootContainer.addView(
                 fullscreenContainer,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            rootContainer.addView(
+                loadingOverlay,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -92,12 +117,12 @@ class MainActivity : Activity() {
 
             val savedUrl = getServerUrl()
             if (savedUrl.isBlank()) {
+                hideLoadingOverlay()
                 showServerUrlDialog(firstLaunch = true)
             } else {
                 loadServerUrl(savedUrl)
             }
         } catch (t: Throwable) {
-            // 兜底展示异常信息，避免在特殊 ROM 上直接无提示闪退
             val errorView = TextView(this).apply {
                 setBackgroundColor(Color.parseColor("#09090B"))
                 setTextColor(Color.WHITE)
@@ -109,12 +134,23 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun extractKernelVersion(ua: String?): String {
+        if (ua.isNullOrBlank()) return "未知"
+        val match = Regex("Chrome/([0-9.]+)").find(ua)
+        return if (match != null) "Chrome ${match.groupValues[1]}" else ua.take(60)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(): WebView {
         return WebView(this).apply {
             setBackgroundColor(Color.parseColor("#09090B"))
             isFocusable = true
             isFocusableInTouchMode = true
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
             settings.apply {
                 javaScriptEnabled = true
@@ -131,9 +167,28 @@ class MainActivity : Activity() {
             }
 
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val target = request?.url?.toString() ?: return false
+                    return if (target.startsWith("http://") || target.startsWith("https://")) {
+                        false
+                    } else {
+                        true
+                    }
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    pageLoadedOnce = true
+                    cancelLoadTimeout()
+                    hideLoadingOverlay()
                     applyImmersiveFullscreen()
+                    // 若页面加载完但捕获到了严重 JS 语法错（旧版 WebView 常见），给出提示
+                    if (lastJsError.contains("SyntaxError", ignoreCase = true)) {
+                        showErrorOverlay("投影仪内置 WebView 版本过旧，无法解析页面脚本。\nJS 报错：$lastJsError")
+                    }
                 }
 
                 override fun onReceivedError(
@@ -143,13 +198,36 @@ class MainActivity : Activity() {
                 ) {
                     super.onReceivedError(view, request, error)
                     if (request?.isForMainFrame == true) {
+                        cancelLoadTimeout()
+                        hideLoadingOverlay()
+                        val code = error?.errorCode ?: 0
                         val reason = error?.description?.toString() ?: "无法连接到服务器"
-                        showErrorOverlay(reason)
+                        showErrorOverlay("$reason (code=$code)")
                     }
                 }
             }
 
             webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    super.onProgressChanged(view, newProgress)
+                    if (loadingOverlay.visibility == View.VISIBLE) {
+                        loadingStatusView.text = "正在连接 ${getServerUrl()}  ($newProgress%)"
+                    }
+                    if (newProgress >= 90 && pageLoadedOnce) {
+                        hideLoadingOverlay()
+                    }
+                }
+
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                    if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                        val msg = consoleMessage.message() ?: ""
+                        if (msg.isNotBlank()) {
+                            lastJsError = msg.take(240)
+                        }
+                    }
+                    return super.onConsoleMessage(consoleMessage)
+                }
+
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                     if (view == null) return
                     if (customView != null) {
@@ -158,6 +236,8 @@ class MainActivity : Activity() {
                     }
                     customView = view
                     customViewCallback = callback
+                    // 视频全屏时自动切换为横屏，退出后恢复自适应
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     fullscreenContainer.addView(
                         view,
                         FrameLayout.LayoutParams(
@@ -177,6 +257,82 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun createLoadingOverlay(): LinearLayout {
+        val density = resources.displayMetrics.density
+        val pad = (32 * density).toInt()
+        val gap = (14 * density).toInt()
+
+        val titleView = TextView(this).apply {
+            text = "LibreTV"
+            setTextColor(Color.WHITE)
+            textSize = 28f
+            gravity = Gravity.CENTER
+        }
+
+        loadingStatusView = TextView(this).apply {
+            text = "正在连接服务器..."
+            setTextColor(Color.parseColor("#E4E4E7"))
+            textSize = 16f
+            gravity = Gravity.CENTER
+        }
+
+        loadingKernelView = TextView(this).apply {
+            text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})  ·  内核：$webViewKernelInfo"
+            setTextColor(Color.parseColor("#71717A"))
+            textSize = 13f
+            gravity = Gravity.CENTER
+        }
+
+        val changeUrlBtn = Button(this).apply {
+            text = "修改服务器地址"
+            isFocusable = true
+            setOnClickListener { showServerUrlDialog(firstLaunch = false) }
+        }
+
+        val retryBtn = Button(this).apply {
+            text = "重新加载"
+            isFocusable = true
+            setOnClickListener {
+                val url = getServerUrl()
+                if (url.isNotBlank()) loadServerUrl(url) else showServerUrlDialog(firstLaunch = false)
+            }
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(retryBtn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = gap })
+            addView(changeUrlBtn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+        }
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#FF0F172A"))
+            setPadding(pad, pad, pad, pad)
+            visibility = View.VISIBLE
+            addView(titleView)
+            addView(loadingStatusView, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = gap })
+            addView(loadingKernelView, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = gap / 2
+                bottomMargin = gap * 2
+            })
+            addView(btnRow)
+        }
+    }
+
     private fun createErrorOverlay(): LinearLayout {
         val density = resources.displayMetrics.density
         val pad = (32 * density).toInt()
@@ -190,13 +346,14 @@ class MainActivity : Activity() {
         }
 
         errorDetailView = TextView(this).apply {
-            setTextColor(Color.parseColor("#A1A1AA"))
+            setTextColor(Color.parseColor("#D4D4D8"))
             textSize = 15f
             gravity = Gravity.CENTER
         }
 
         val retryButton = Button(this).apply {
             text = "重试连接"
+            isFocusable = true
             setOnClickListener {
                 hideErrorOverlay()
                 val url = getServerUrl()
@@ -206,6 +363,7 @@ class MainActivity : Activity() {
 
         val changeUrlButton = Button(this).apply {
             text = "修改服务器地址"
+            isFocusable = true
             setOnClickListener {
                 showServerUrlDialog(firstLaunch = false)
             }
@@ -227,7 +385,7 @@ class MainActivity : Activity() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#EE09090B"))
+            setBackgroundColor(Color.parseColor("#F509090B"))
             setPadding(pad, pad, pad, pad)
             visibility = View.GONE
             addView(titleView)
@@ -242,15 +400,50 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun showLoadingOverlay(url: String) {
+        loadingStatusView.text = "正在连接 $url  (0%)"
+        loadingKernelView.text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})  ·  内核：$webViewKernelInfo"
+        loadingOverlay.visibility = View.VISIBLE
+        loadingOverlay.requestFocus()
+    }
+
+    private fun hideLoadingOverlay() {
+        loadingOverlay.visibility = View.GONE
+    }
+
     private fun showErrorOverlay(reason: String) {
         val current = getServerUrl()
-        errorDetailView.text = "当前地址：$current\n错误：$reason\n\n请确认电脑已启动 LibreTV 且与投影仪在同一局域网（按遥控器菜单键也可随时修改地址）"
+        val jsHint = if (lastJsError.isNotBlank()) "\n页面报错：$lastJsError" else ""
+        errorDetailView.text =
+            "当前地址：$current\n" +
+            "系统内核：Android ${Build.VERSION.RELEASE} · $webViewKernelInfo\n" +
+            "原因：$reason$jsHint\n\n" +
+            "请确认：\n1. 电脑已启动 LibreTV 且与投影仪在同一局域网 Wi-Fi\n" +
+            "2. 按遥控器「菜单键」或长按「返回键」可随时修改服务器地址"
         errorOverlay.visibility = View.VISIBLE
         errorOverlay.requestFocus()
     }
 
     private fun hideErrorOverlay() {
         errorOverlay.visibility = View.GONE
+    }
+
+    private fun startLoadTimeout(url: String) {
+        cancelLoadTimeout()
+        val task = Runnable {
+            if (!pageLoadedOnce && loadingOverlay.visibility == View.VISIBLE) {
+                webView.stopLoading()
+                hideLoadingOverlay()
+                showErrorOverlay("连接超时（15 秒未响应），请检查投影仪与电脑是否在同一局域网或电脑防火墙是否放行 8080 端口")
+            }
+        }
+        loadTimeoutRunnable = task
+        mainHandler.postDelayed(task, LOAD_TIMEOUT_MS)
+    }
+
+    private fun cancelLoadTimeout() {
+        loadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        loadTimeoutRunnable = null
     }
 
     private fun getServerUrl(): String {
@@ -284,9 +477,12 @@ class MainActivity : Activity() {
     }
 
     private fun loadServerUrl(url: String) {
+        pageLoadedOnce = false
+        lastJsError = ""
         hideErrorOverlay()
+        showLoadingOverlay(url)
+        startLoadTimeout(url)
         webView.loadUrl(url)
-        webView.requestFocus()
     }
 
     private fun showTvMenuDialog() {
@@ -295,7 +491,8 @@ class MainActivity : Activity() {
             "修改服务器地址（当前：$current）",
             "刷新当前页面",
             "返回首页",
-            "清理缓存并刷新"
+            "清理缓存并刷新",
+            "查看设备内核信息（$webViewKernelInfo）"
         )
         AlertDialog.Builder(this)
             .setTitle("LibreTV 菜单")
@@ -316,6 +513,13 @@ class MainActivity : Activity() {
                         webView.reload()
                         Toast.makeText(this, "已清理缓存", Toast.LENGTH_SHORT).show()
                     }
+                    4 -> {
+                        Toast.makeText(
+                            this,
+                            "Android ${Build.VERSION.RELEASE} / $webViewKernelInfo",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
             }
             .setNegativeButton("取消", null)
@@ -325,14 +529,14 @@ class MainActivity : Activity() {
     private fun showServerUrlDialog(firstLaunch: Boolean) {
         val input = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            hint = "例如 192.168.1.100:8080"
+            hint = "例如 192.168.1.5:8080"
             setText(getServerUrl())
             setSelection(text.length)
         }
 
         val builder = AlertDialog.Builder(this)
             .setTitle("设置 LibreTV 服务器地址")
-            .setMessage("请输入运行 LibreTV 的局域网电脑 IP（默认端口 8080），以后按遥控器「菜单键」可随时修改：")
+            .setMessage("请输入运行 LibreTV 的局域网电脑 IP（默认端口 8080），以后按遥控器「菜单键」或长按「返回键」可随时修改：")
             .setView(input)
             .setPositiveButton("确定") { _, _ ->
                 val normalized = normalizeServerUrl(input.text.toString())
@@ -362,7 +566,16 @@ class MainActivity : Activity() {
         customView = null
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         applyImmersiveFullscreen()
+    }
+
+    override fun onKeyLongPress(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && ::webView.isInitialized) {
+            showTvMenuDialog()
+            return true
+        }
+        return super.onKeyLongPress(keyCode, event)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -376,6 +589,7 @@ class MainActivity : Activity() {
                 return true
             }
             KeyEvent.KEYCODE_BACK -> {
+                event?.startTracking()
                 if (customView != null) {
                     exitVideoFullscreen()
                     return true
@@ -393,7 +607,7 @@ class MainActivity : Activity() {
                     finish()
                 } else {
                     lastBackPressedMs = now
-                    Toast.makeText(this, "再按一次返回键退出 LibreTV（菜单键可改地址）", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "再按一次返回键退出（菜单键或长按返回可改地址）", Toast.LENGTH_SHORT).show()
                 }
                 return true
             }
@@ -439,6 +653,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        cancelLoadTimeout()
         if (::rootContainer.isInitialized) rootContainer.removeAllViews()
         if (::webView.isInitialized) webView.destroy()
         super.onDestroy()
