@@ -94,7 +94,7 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(TvUi.BG_ROOT)
-            setPadding(pad, TvUi.dp(this, 14), pad, TvUi.dp(this, 12))
+            setPadding(pad, TvUi.dp(this@MainActivity, 14), pad, TvUi.dp(this@MainActivity, 12))
         }
 
         // 顶部栏：品牌名 + 导航 Tab
