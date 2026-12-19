@@ -57,5 +57,5 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.4.1")
 
     // 轻量图片加载与磁盘缓存（仅占少量 cacheDir 空间，支持一键清理）
-    implementation("io.coil-kt:coil:2.7.0")
+    implementation("io.coil-kt:coil:2.6.0")
 }
