@@ -43,7 +43,7 @@ class MainActivity : Activity() {
     }
 
     private lateinit var rootContainer: FrameLayout
-    private lateinit var webView: WebView
+    private var webView: WebView? = null
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var loadingOverlay: LinearLayout
     private lateinit var loadingStatusView: TextView
@@ -55,7 +55,7 @@ class MainActivity : Activity() {
     private var loadTimeoutRunnable: Runnable? = null
     private var pageLoadedOnce = false
     private var lastJsError: String = ""
-    private var webViewKernelInfo: String = "未知"
+    private var webViewKernelInfo: String = "检测中..."
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -69,11 +69,8 @@ class MainActivity : Activity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
             rootContainer = FrameLayout(this).apply {
-                setBackgroundColor(Color.parseColor("#09090B"))
+                setBackgroundColor(Color.parseColor("#0F172A"))
             }
-
-            webView = createWebView()
-            webViewKernelInfo = extractKernelVersion(webView.settings.userAgentString)
 
             fullscreenContainer = FrameLayout(this).apply {
                 setBackgroundColor(Color.BLACK)
@@ -82,13 +79,7 @@ class MainActivity : Activity() {
             loadingOverlay = createLoadingOverlay()
             errorOverlay = createErrorOverlay()
 
-            rootContainer.addView(
-                webView,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            )
+            // 先渲染纯原生加载界面，绝不在 setContentView 之前创建 WebView（避免投影仪 WebView 阻塞导致纯黑屏）
             rootContainer.addView(
                 fullscreenContainer,
                 FrameLayout.LayoutParams(
@@ -112,9 +103,60 @@ class MainActivity : Activity() {
             )
 
             setContentView(rootContainer)
-            // 必须在 setContentView 之后再设置沉浸式全屏，否则 Android 11+ 部分机型调用 insetsController 会闪退
-            rootContainer.post { applyImmersiveFullscreen() }
+            loadingStatusView.text = "步骤 1/3：正在检测系统 WebView 组件..."
+            loadingKernelView.text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
 
+            // 必须在 setContentView 之后再设置沉浸式全屏，并延迟初始化 WebView，确保首帧立刻可见
+            rootContainer.post { applyImmersiveFullscreen() }
+            mainHandler.postDelayed({ initWebViewAndStart() }, 250L)
+        } catch (t: Throwable) {
+            showFatalScreen("onCreate 异常", t)
+        }
+    }
+
+    private fun showFatalScreen(stage: String, t: Throwable) {
+        val errorView = TextView(this).apply {
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            setTextColor(Color.WHITE)
+            setPadding(48, 48, 48, 48)
+            textSize = 15f
+            text = "LibreTV $stage：\n${t.javaClass.name}: ${t.message}\n\n${t.stackTraceToString().take(1500)}"
+        }
+        setContentView(errorView)
+    }
+
+    private fun initWebViewAndStart() {
+        try {
+            // 先检测系统是否安装了 WebView 包（Android 8.0+）
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val pkg = runCatching { WebView.getCurrentWebViewPackage() }.getOrNull()
+                if (pkg == null) {
+                    hideLoadingOverlay()
+                    showErrorOverlay("当前投影仪系统未安装 Android System WebView 组件，无法运行网页内核。")
+                    return
+                }
+                webViewKernelInfo = "${pkg.packageName} (${pkg.versionName})"
+                loadingKernelView.text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n组件：$webViewKernelInfo"
+            }
+
+            loadingStatusView.text = "步骤 2/3：正在初始化 WebView 内核..."
+            val wv = createWebView()
+            webView = wv
+            val uaKernel = extractKernelVersion(wv.settings.userAgentString)
+            webViewKernelInfo = if (webViewKernelInfo.startsWith("检测")) uaKernel else "$uaKernel · $webViewKernelInfo"
+            loadingKernelView.text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n内核：$webViewKernelInfo"
+
+            // 将 WebView 放在最底层（loadingOverlay 之下）
+            rootContainer.addView(
+                wv,
+                0,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+
+            loadingStatusView.text = "步骤 3/3：准备连接服务器..."
             val savedUrl = getServerUrl()
             if (savedUrl.isBlank()) {
                 hideLoadingOverlay()
@@ -123,14 +165,8 @@ class MainActivity : Activity() {
                 loadServerUrl(savedUrl)
             }
         } catch (t: Throwable) {
-            val errorView = TextView(this).apply {
-                setBackgroundColor(Color.parseColor("#09090B"))
-                setTextColor(Color.WHITE)
-                setPadding(48, 48, 48, 48)
-                textSize = 14f
-                text = "LibreTV 启动异常：\n${t.javaClass.name}: ${t.message}\n\n${t.stackTraceToString().take(1500)}"
-            }
-            setContentView(errorView)
+            hideLoadingOverlay()
+            showErrorOverlay("WebView 初始化失败：${t.javaClass.simpleName}: ${t.message}")
         }
     }
 
@@ -246,7 +282,7 @@ class MainActivity : Activity() {
                         )
                     )
                     fullscreenContainer.visibility = View.VISIBLE
-                    webView.visibility = View.INVISIBLE
+                    webView?.visibility = View.INVISIBLE
                     applyImmersiveFullscreen()
                 }
 
@@ -432,7 +468,7 @@ class MainActivity : Activity() {
         cancelLoadTimeout()
         val task = Runnable {
             if (!pageLoadedOnce && loadingOverlay.visibility == View.VISIBLE) {
-                webView.stopLoading()
+                webView?.stopLoading()
                 hideLoadingOverlay()
                 showErrorOverlay("连接超时（15 秒未响应），请检查投影仪与电脑是否在同一局域网或电脑防火墙是否放行 8080 端口")
             }
@@ -482,7 +518,7 @@ class MainActivity : Activity() {
         hideErrorOverlay()
         showLoadingOverlay(url)
         startLoadTimeout(url)
-        webView.loadUrl(url)
+        webView?.loadUrl(url)
     }
 
     private fun showTvMenuDialog() {
@@ -501,16 +537,16 @@ class MainActivity : Activity() {
                     0 -> showServerUrlDialog(firstLaunch = false)
                     1 -> {
                         hideErrorOverlay()
-                        webView.reload()
+                        webView?.reload()
                     }
                     2 -> {
                         val url = getServerUrl()
                         if (url.isNotBlank()) loadServerUrl(url)
                     }
                     3 -> {
-                        webView.clearCache(true)
+                        webView?.clearCache(true)
                         hideErrorOverlay()
-                        webView.reload()
+                        webView?.reload()
                         Toast.makeText(this, "已清理缓存", Toast.LENGTH_SHORT).show()
                     }
                     4 -> {
@@ -562,7 +598,7 @@ class MainActivity : Activity() {
         val view = customView ?: return
         fullscreenContainer.removeView(view)
         fullscreenContainer.visibility = View.GONE
-        webView.visibility = View.VISIBLE
+        webView?.visibility = View.VISIBLE
         customView = null
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
@@ -571,7 +607,7 @@ class MainActivity : Activity() {
     }
 
     override fun onKeyLongPress(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK && ::webView.isInitialized) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
             showTvMenuDialog()
             return true
         }
@@ -579,7 +615,6 @@ class MainActivity : Activity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (!::webView.isInitialized) return super.onKeyDown(keyCode, event)
         when (keyCode) {
             KeyEvent.KEYCODE_MENU,
             KeyEvent.KEYCODE_SETTINGS,
@@ -594,12 +629,12 @@ class MainActivity : Activity() {
                     exitVideoFullscreen()
                     return true
                 }
-                if (errorOverlay.visibility == View.VISIBLE) {
+                if (::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE) {
                     hideErrorOverlay()
                     return true
                 }
-                if (webView.canGoBack()) {
-                    webView.goBack()
+                if (webView?.canGoBack() == true) {
+                    webView?.goBack()
                     return true
                 }
                 val now = System.currentTimeMillis()
@@ -644,18 +679,19 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        if (::webView.isInitialized) webView.onPause()
+        webView?.onPause()
     }
 
     override fun onResume() {
         super.onResume()
-        if (::webView.isInitialized) webView.onResume()
+        webView?.onResume()
     }
 
     override fun onDestroy() {
         cancelLoadTimeout()
         if (::rootContainer.isInitialized) rootContainer.removeAllViews()
-        if (::webView.isInitialized) webView.destroy()
+        webView?.destroy()
+        webView = null
         super.onDestroy()
     }
 }
