@@ -463,18 +463,18 @@ class PlayerActivity : AppCompatActivity() {
             .show()
     }
 
+    private data class VideoTrackChoice(
+        val label: String,
+        val height: Int,
+        val bitrate: Int,
+        val group: androidx.media3.common.TrackGroup,
+        val trackIndex: Int,
+        val selected: Boolean
+    )
+
     private fun showQualityDialog() {
         val exo = player ?: return
         val selector = trackSelector ?: return
-
-        data class VideoTrackChoice(
-            val label: String,
-            val height: Int,
-            val bitrate: Int,
-            val group: androidx.media3.common.TrackGroup,
-            val trackIndex: Int,
-            val selected: Boolean
-        )
 
         val choices = mutableListOf<VideoTrackChoice>()
         for (group in exo.currentTracks.groups) {
