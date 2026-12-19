@@ -16,12 +16,12 @@ android {
         applicationId = "com.libretv.tv"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "2.0.1"
 
         ndk {
-            // 覆盖 32 位 Android 9 投影仪（armeabi-v7a）与 64 位设备（arm64-v8a）
-            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+            // 仅保留 32 位 ARM（armeabi-v7a），适配 Android 9 投影仪并大幅减小 APK 体积
+            abiFilters += listOf("armeabi-v7a")
         }
 
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"$escapedServerUrl\"")
