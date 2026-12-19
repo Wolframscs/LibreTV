@@ -4,14 +4,20 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -28,6 +34,8 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.WebRequestError
+import kotlin.math.max
+import kotlin.math.min
 
 class MainActivity : Activity() {
 
@@ -37,6 +45,7 @@ class MainActivity : Activity() {
         private const val EXIT_INTERVAL_MS = 2000L
         private const val LOAD_TIMEOUT_MS = 20_000L
         private const val ENGINE_LABEL = "GeckoView 130（内置现代内核）"
+        private const val CURSOR_HIDE_DELAY_MS = 8000L
     }
 
     private lateinit var rootContainer: FrameLayout
@@ -45,16 +54,27 @@ class MainActivity : Activity() {
     private lateinit var loadingKernelView: TextView
     private lateinit var errorOverlay: LinearLayout
     private lateinit var errorDetailView: TextView
+    private lateinit var cursorOverlay: CursorOverlayView
 
     private var geckoView: GeckoView? = null
     private var geckoSession: GeckoSession? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var loadTimeoutRunnable: Runnable? = null
+    private var hideCursorRunnable: Runnable? = null
     private var pageLoadedOnce = false
     private var canGoBackState = false
     private var isVideoFullscreen = false
     private var lastBackPressedMs: Long = 0L
+
+    // 遥控器内置虚拟鼠标状态（默认开启，投影仪方向键移动光标、确认键模拟点击、触边自动滚动）
+    private var virtualMouseEnabled = true
+    private var cursorX = 0f
+    private var cursorY = 0f
+    private var cursorInitialized = false
+    private var lastMoveKeyCode = 0
+    private var lastMoveKeyTimeMs = 0L
+    private var consecutiveMoves = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,6 +89,9 @@ class MainActivity : Activity() {
 
             loadingOverlay = createLoadingOverlay()
             errorOverlay = createErrorOverlay()
+            cursorOverlay = CursorOverlayView(this).apply {
+                visibility = View.GONE
+            }
 
             rootContainer.addView(
                 loadingOverlay,
@@ -79,6 +102,13 @@ class MainActivity : Activity() {
             )
             rootContainer.addView(
                 errorOverlay,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            rootContainer.addView(
+                cursorOverlay,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -147,6 +177,11 @@ class MainActivity : Activity() {
                             cancelLoadTimeout()
                             hideLoadingOverlay()
                             applyImmersiveFullscreen()
+                            // 页面就绪后短暂显示虚拟鼠标提示
+                            if (virtualMouseEnabled) {
+                                ensureCursorInitialized()
+                                showVirtualCursor()
+                            }
                         }
                     }
                 }
@@ -214,6 +249,192 @@ class MainActivity : Activity() {
             showErrorOverlay("内置浏览器引擎初始化失败：${t.javaClass.simpleName}: ${t.message}")
         }
     }
+
+    // ==================== 遥控器内置虚拟鼠标 ====================
+
+    private fun isWebInteractive(): Boolean {
+        return geckoView != null &&
+            loadingOverlay.visibility != View.VISIBLE &&
+            errorOverlay.visibility != View.VISIBLE
+    }
+
+    private fun ensureCursorInitialized() {
+        val w = rootContainer.width
+        val h = rootContainer.height
+        if (w <= 0 || h <= 0) return
+        if (!cursorInitialized) {
+            cursorX = w * 0.5f
+            cursorY = h * 0.5f
+            cursorInitialized = true
+        } else {
+            cursorX = cursorX.coerceIn(0f, w.toFloat())
+            cursorY = cursorY.coerceIn(0f, h.toFloat())
+        }
+        cursorOverlay.updatePosition(cursorX, cursorY)
+    }
+
+    private fun showVirtualCursor() {
+        cursorOverlay.visibility = View.VISIBLE
+        cursorOverlay.bringToFront()
+        scheduleCursorAutoHide()
+    }
+
+    private fun hideVirtualCursor() {
+        hideCursorRunnable?.let { mainHandler.removeCallbacks(it) }
+        hideCursorRunnable = null
+        cursorOverlay.visibility = View.GONE
+    }
+
+    private fun scheduleCursorAutoHide() {
+        hideCursorRunnable?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable { cursorOverlay.visibility = View.GONE }
+        hideCursorRunnable = task
+        mainHandler.postDelayed(task, CURSOR_HIDE_DELAY_MS)
+    }
+
+    private fun computeMoveStep(keyCode: Int): Float {
+        val now = SystemClock.uptimeMillis()
+        val density = resources.displayMetrics.density
+        if (keyCode == lastMoveKeyCode && now - lastMoveKeyTimeMs < 260L) {
+            consecutiveMoves = min(consecutiveMoves + 1, 14)
+        } else {
+            consecutiveMoves = 0
+        }
+        lastMoveKeyCode = keyCode
+        lastMoveKeyTimeMs = now
+        // 点按精细移动（18dp），长按平滑加速到 44dp
+        val baseDp = 18f + consecutiveMoves * 2f
+        return baseDp * density
+    }
+
+    private fun moveVirtualCursor(keyCode: Int) {
+        val w = rootContainer.width.toFloat()
+        val h = rootContainer.height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        ensureCursorInitialized()
+
+        val step = computeMoveStep(keyCode)
+        val edgeMargin = 48f * resources.displayMetrics.density
+
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                if (cursorY <= edgeMargin) {
+                    performPageScroll(scrollDown = false)
+                }
+                cursorY = max(4f, cursorY - step)
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (cursorY >= h - edgeMargin) {
+                    performPageScroll(scrollDown = true)
+                }
+                cursorY = min(h - 4f, cursorY + step)
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                cursorX = max(4f, cursorX - step)
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                cursorX = min(w - 4f, cursorX + step)
+            }
+        }
+
+        cursorOverlay.updatePosition(cursorX, cursorY)
+        showVirtualCursor()
+    }
+
+    /** 在光标当前位置向 GeckoView 派发一次真实的触摸点击事件 */
+    private fun dispatchVirtualClick() {
+        val gv = geckoView ?: return
+        ensureCursorInitialized()
+        showVirtualCursor()
+
+        val x = cursorX
+        val y = cursorY
+        val downTime = SystemClock.uptimeMillis()
+
+        val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        gv.dispatchTouchEvent(downEvent)
+        downEvent.recycle()
+
+        cursorOverlay.flashClick()
+
+        mainHandler.postDelayed({
+            val upTime = SystemClock.uptimeMillis()
+            val upEvent = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x, y, 0).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
+            gv.dispatchTouchEvent(upEvent)
+            upEvent.recycle()
+        }, 45L)
+    }
+
+    /** 模拟手指上下滑动翻页，解决遥控器无法滚动长页面的问题 */
+    private fun performPageScroll(scrollDown: Boolean) {
+        val gv = geckoView ?: return
+        val w = gv.width.toFloat()
+        val h = gv.height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val x = w * 0.5f
+        val startY = if (scrollDown) h * 0.68f else h * 0.32f
+        val endY = if (scrollDown) h * 0.32f else h * 0.68f
+        val steps = 6
+        val downTime = SystemClock.uptimeMillis()
+
+        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, startY, 0).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        gv.dispatchTouchEvent(down)
+        down.recycle()
+
+        for (i in 1..steps) {
+            val fraction = i.toFloat() / steps
+            val curY = startY + (endY - startY) * fraction
+            val delay = i * 16L
+            mainHandler.postDelayed({
+                val t = SystemClock.uptimeMillis()
+                val move = MotionEvent.obtain(downTime, t, MotionEvent.ACTION_MOVE, x, curY, 0).apply {
+                    source = InputDevice.SOURCE_TOUCHSCREEN
+                }
+                gv.dispatchTouchEvent(move)
+                move.recycle()
+                if (i == steps) {
+                    val up = MotionEvent.obtain(downTime, t + 10L, MotionEvent.ACTION_UP, x, curY, 0).apply {
+                        source = InputDevice.SOURCE_TOUCHSCREEN
+                    }
+                    gv.dispatchTouchEvent(up)
+                    up.recycle()
+                }
+            }, delay)
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (virtualMouseEnabled && isWebInteractive()) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        moveVirtualCursor(event.keyCode)
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER -> {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                        dispatchVirtualClick()
+                    }
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    // ==================== 界面覆盖层与菜单 ====================
 
     private fun createLoadingOverlay(): LinearLayout {
         val density = resources.displayMetrics.density
@@ -359,6 +580,7 @@ class MainActivity : Activity() {
     }
 
     private fun showLoadingOverlay(url: String) {
+        hideVirtualCursor()
         loadingStatusView.text = "正在连接 $url  (0%)"
         loadingOverlay.visibility = View.VISIBLE
         loadingOverlay.requestFocus()
@@ -370,6 +592,7 @@ class MainActivity : Activity() {
     }
 
     private fun showErrorOverlay(reason: String) {
+        hideVirtualCursor()
         val current = getServerUrl()
         errorDetailView.text =
             "当前地址：$current\n" +
@@ -442,7 +665,11 @@ class MainActivity : Activity() {
 
     private fun showTvMenuDialog() {
         val current = getServerUrl().ifBlank { "未设置" }
+        val mouseState = if (virtualMouseEnabled) "开启（方向键移鼠标）" else "关闭（原生方向键）"
         val items = arrayOf(
+            "遥控器虚拟鼠标：$mouseState",
+            "页面向下滚动",
+            "页面向上滚动",
             "修改服务器地址（当前：$current）",
             "刷新当前页面",
             "返回首页"
@@ -451,12 +678,25 @@ class MainActivity : Activity() {
             .setTitle("LibreTV 菜单")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showServerUrlDialog(firstLaunch = false)
-                    1 -> {
+                    0 -> {
+                        virtualMouseEnabled = !virtualMouseEnabled
+                        if (virtualMouseEnabled) {
+                            ensureCursorInitialized()
+                            showVirtualCursor()
+                            Toast.makeText(this, "已开启遥控器虚拟鼠标（方向键移动，确认键点击）", Toast.LENGTH_SHORT).show()
+                        } else {
+                            hideVirtualCursor()
+                            Toast.makeText(this, "已切换为原生方向键模式", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    1 -> performPageScroll(scrollDown = true)
+                    2 -> performPageScroll(scrollDown = false)
+                    3 -> showServerUrlDialog(firstLaunch = false)
+                    4 -> {
                         hideErrorOverlay()
                         geckoSession?.reload()
                     }
-                    2 -> {
+                    5 -> {
                         val url = getServerUrl()
                         if (url.isNotBlank()) loadServerUrl(url)
                     }
@@ -534,7 +774,7 @@ class MainActivity : Activity() {
                     finish()
                 } else {
                     lastBackPressedMs = now
-                    Toast.makeText(this, "再按一次返回键退出（菜单键或长按返回可改地址）", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "再按一次返回键退出（菜单键或长按返回开菜单）", Toast.LENGTH_SHORT).show()
                 }
                 return true
             }
@@ -571,9 +811,78 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         cancelLoadTimeout()
+        hideVirtualCursor()
         geckoSession?.close()
         geckoSession = null
         geckoView = null
         super.onDestroy()
+    }
+}
+
+/**
+ * 覆盖在 GeckoView 上方的轻量虚拟鼠标指针（不拦截触摸事件）：
+ * 白色箭头 + 蓝色高亮描边，点击时短暂闪烁波纹反馈。
+ */
+private class CursorOverlayView(context: Context) : View(context) {
+    private var xPos = 0f
+    private var yPos = 0f
+    private var clicking = false
+    private val density = resources.displayMetrics.density
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#2563EB")
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f * density
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val clickRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#993B82F6")
+        style = Paint.Style.STROKE
+        strokeWidth = 3f * density
+    }
+    private val arrowPath = Path()
+
+    init {
+        isClickable = false
+        isFocusable = false
+    }
+
+    fun updatePosition(x: Float, y: Float) {
+        xPos = x
+        yPos = y
+        invalidate()
+    }
+
+    fun flashClick() {
+        clicking = true
+        invalidate()
+        postDelayed({
+            clicking = false
+            invalidate()
+        }, 160L)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val s = 18f * density
+        if (clicking) {
+            canvas.drawCircle(xPos, yPos, 14f * density, clickRingPaint)
+        }
+        arrowPath.reset()
+        arrowPath.moveTo(xPos, yPos)
+        arrowPath.lineTo(xPos, yPos + s * 1.15f)
+        arrowPath.lineTo(xPos + s * 0.34f, yPos + s * 0.85f)
+        arrowPath.lineTo(xPos + s * 0.62f, yPos + s * 1.32f)
+        arrowPath.lineTo(xPos + s * 0.82f, yPos + s * 1.20f)
+        arrowPath.lineTo(xPos + s * 0.54f, yPos + s * 0.75f)
+        arrowPath.lineTo(xPos + s * 0.92f, yPos + s * 0.75f)
+        arrowPath.close()
+
+        canvas.drawPath(arrowPath, fillPaint)
+        canvas.drawPath(arrowPath, strokePaint)
     }
 }

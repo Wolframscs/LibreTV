@@ -16,8 +16,8 @@ android {
         applicationId = "com.libretv.tv"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
-        versionName = "2.0.1"
+        versionCode = 4
+        versionName = "2.1.0"
 
         ndk {
             // 仅保留 32 位 ARM（armeabi-v7a），适配 Android 9 投影仪并大幅减小 APK 体积
