@@ -20,6 +20,11 @@ export function isPasswordConfigured(): boolean {
   return getPassword().length > 0;
 }
 
+/** 仅局域网自用免密模式（.env 配置 DISABLE_AUTH=1 时生效） */
+export function isAuthDisabled(): boolean {
+  return process.env.DISABLE_AUTH === '1' || process.env.DISABLE_AUTH === 'true';
+}
+
 function getSecret(): string {
   if (process.env.PROXY_SECRET) return process.env.PROXY_SECRET;
   return crypto.createHash('sha256').update(getPassword() + ':libretv::session-salt').digest('hex');

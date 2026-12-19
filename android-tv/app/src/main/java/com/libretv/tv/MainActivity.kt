@@ -1,888 +1,832 @@
 package com.libretv.tv
 
-import android.app.Activity
-import android.app.AlertDialog
-import android.content.Context
-import android.content.pm.ActivityInfo
-import android.graphics.Canvas
+import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
-import android.os.Build
+import android.graphics.Typeface
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
-import android.view.InputDevice
 import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowInsets
-import android.view.WindowInsetsController
-import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
-import org.mozilla.geckoview.GeckoResult
-import org.mozilla.geckoview.GeckoRuntime
-import org.mozilla.geckoview.GeckoSession
-import org.mozilla.geckoview.GeckoView
-import org.mozilla.geckoview.WebRequestError
-import kotlin.math.max
-import kotlin.math.min
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import coil.load
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import java.util.Locale
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
 
-    companion object {
-        private const val PREFS_NAME = "libretv_prefs"
-        private const val KEY_SERVER_URL = "server_url"
-        private const val EXIT_INTERVAL_MS = 2000L
-        private const val LOAD_TIMEOUT_MS = 20_000L
-        private const val ENGINE_LABEL = "GeckoView 130（内置现代内核）"
-        private const val CURSOR_HIDE_DELAY_MS = 8000L
+    private enum class Tab(val label: String) {
+        MOVIE("🎬 电影"),
+        TV("📺 剧集"),
+        ANIME("✨ 动漫"),
+        VARIETY("🎤 综艺"),
+        SEARCH("🔍 搜索"),
+        HISTORY("🕒 历史"),
+        FAVORITES("⭐ 收藏"),
+        SETTINGS("⚙ 设置")
     }
 
-    private lateinit var rootContainer: FrameLayout
-    private lateinit var loadingOverlay: LinearLayout
-    private lateinit var loadingStatusView: TextView
-    private lateinit var loadingKernelView: TextView
-    private lateinit var errorOverlay: LinearLayout
-    private lateinit var errorDetailView: TextView
-    private lateinit var cursorOverlay: CursorOverlayView
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var loadJob: Job? = null
+    private var sources: List<SourceConfig> = emptyList()
 
-    private var geckoView: GeckoView? = null
-    private var geckoSession: GeckoSession? = null
+    private var currentTab: Tab = Tab.MOVIE
+    private var lastSearchKeyword: String = ""
+    private var doubanPageStart: Int = 0
+    private val currentCards = mutableListOf<PosterCard>()
+    private var lastBackPressedMs = 0L
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var loadTimeoutRunnable: Runnable? = null
-    private var hideCursorRunnable: Runnable? = null
-    private var pageLoadedOnce = false
-    private var canGoBackState = false
-    private var isVideoFullscreen = false
-    private var lastBackPressedMs: Long = 0L
-
-    // 遥控器内置虚拟鼠标状态（默认开启，投影仪方向键移动光标、确认键模拟点击、触边自动滚动）
-    private var virtualMouseEnabled = true
-    private var cursorX = 0f
-    private var cursorY = 0f
-    private var cursorInitialized = false
-    private var lastMoveKeyCode = 0
-    private var lastMoveKeyTimeMs = 0L
-    private var consecutiveMoves = 0
+    private val tabButtons = mutableMapOf<Tab, Button>()
+    private lateinit var statusBanner: TextView
+    private lateinit var actionBarRow: LinearLayout
+    private lateinit var recyclerView: RecyclerView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var emptyView: TextView
+    private lateinit var adapter: PosterAdapter
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        try {
-            // 观影期间保持屏幕常亮
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        sources = LocalStore.getSources(this)
+        setContentView(buildRootLayout())
 
-            rootContainer = FrameLayout(this).apply {
-                setBackgroundColor(Color.parseColor("#0F172A"))
-            }
-
-            loadingOverlay = createLoadingOverlay()
-            errorOverlay = createErrorOverlay()
-            cursorOverlay = CursorOverlayView(this).apply {
-                visibility = View.GONE
-            }
-
-            rootContainer.addView(
-                loadingOverlay,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            )
-            rootContainer.addView(
-                errorOverlay,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            )
-            rootContainer.addView(
-                cursorOverlay,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            )
-
-            setContentView(rootContainer)
-            loadingStatusView.text = "正在启动内置浏览器内核..."
-            loadingKernelView.text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})  ·  $ENGINE_LABEL"
-
-            rootContainer.post { applyImmersiveFullscreen() }
-            mainHandler.postDelayed({ initGeckoAndStart() }, 150L)
-        } catch (t: Throwable) {
-            showFatalScreen("启动异常", t)
-        }
+        // 首次启动先同步服务端预置点播源，然后加载首页推荐
+        bootstrapAndLoad()
     }
 
-    private fun showFatalScreen(stage: String, t: Throwable) {
-        val errorView = TextView(this).apply {
-            setBackgroundColor(Color.parseColor("#0F172A"))
-            setTextColor(Color.WHITE)
-            setPadding(48, 48, 48, 48)
-            textSize = 15f
-            text = "LibreTV $stage：\n${t.javaClass.name}: ${t.message}\n\n${t.stackTraceToString().take(1500)}"
-        }
-        setContentView(errorView)
+    override fun onResume() {
+        super.onResume()
+        // 从播放页/详情页返回时刷新历史记录与收藏列表
+        if (currentTab == Tab.HISTORY) showHistoryTab()
+        else if (currentTab == Tab.FAVORITES) showFavoritesTab()
     }
 
-    private fun initGeckoAndStart() {
-        try {
-            val runtime = GeckoRuntime.getDefault(this)
-            val session = GeckoSession()
-
-            session.navigationDelegate = object : GeckoSession.NavigationDelegate {
-                override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
-                    canGoBackState = canGoBack
-                }
-
-                override fun onLoadError(
-                    session: GeckoSession,
-                    uri: String?,
-                    error: WebRequestError
-                ): GeckoResult<String>? {
-                    mainHandler.post {
-                        cancelLoadTimeout()
-                        hideLoadingOverlay()
-                        showErrorOverlay("加载失败（category=${error.category}, code=${error.code}）")
-                    }
-                    return null
-                }
-            }
-
-            session.progressDelegate = object : GeckoSession.ProgressDelegate {
-                override fun onProgressChange(session: GeckoSession, progress: Int) {
-                    mainHandler.post {
-                        if (loadingOverlay.visibility == View.VISIBLE) {
-                            loadingStatusView.text = "正在连接 ${getServerUrl()}  ($progress%)"
-                        }
-                    }
-                }
-
-                override fun onPageStop(session: GeckoSession, success: Boolean) {
-                    mainHandler.post {
-                        if (success) {
-                            pageLoadedOnce = true
-                            cancelLoadTimeout()
-                            hideLoadingOverlay()
-                            applyImmersiveFullscreen()
-                            // 页面就绪后短暂显示虚拟鼠标提示
-                            if (virtualMouseEnabled) {
-                                ensureCursorInitialized()
-                                showVirtualCursor()
-                            }
-                        }
-                    }
-                }
-            }
-
-            session.contentDelegate = object : GeckoSession.ContentDelegate {
-                override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
-                    mainHandler.post {
-                        isVideoFullscreen = fullScreen
-                        requestedOrientation = if (fullScreen) {
-                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                        } else {
-                            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                        }
-                        applyImmersiveFullscreen()
-                    }
-                }
-            }
-
-            session.permissionDelegate = object : GeckoSession.PermissionDelegate {
-                override fun onContentPermissionRequest(
-                    session: GeckoSession,
-                    perm: GeckoSession.PermissionDelegate.ContentPermission
-                ): GeckoResult<Int>? {
-                    return when (perm.permission) {
-                        GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE,
-                        GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE -> {
-                            GeckoResult.fromValue(
-                                GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
-                            )
-                        }
-                        else -> super.onContentPermissionRequest(session, perm)
-                    }
-                }
-            }
-
-            session.open(runtime)
-            val gv = GeckoView(this).apply {
-                isFocusable = true
-                isFocusableInTouchMode = true
-                setSession(session)
-            }
-
-            geckoSession = session
-            geckoView = gv
-
-            rootContainer.addView(
-                gv,
-                0,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            )
-
-            val savedUrl = getServerUrl()
-            if (savedUrl.isBlank()) {
-                hideLoadingOverlay()
-                showServerUrlDialog(firstLaunch = true)
-            } else {
-                loadServerUrl(savedUrl)
-            }
-        } catch (t: Throwable) {
-            hideLoadingOverlay()
-            showErrorOverlay("内置浏览器引擎初始化失败：${t.javaClass.simpleName}: ${t.message}")
-        }
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
     }
 
-    // ==================== 遥控器内置虚拟鼠标 ====================
+    private fun buildRootLayout(): View {
+        val pad = TvUi.dp(this, 20)
+        val gap = TvUi.dp(this, 10)
 
-    private fun isWebInteractive(): Boolean {
-        return geckoView != null &&
-            loadingOverlay.visibility != View.VISIBLE &&
-            errorOverlay.visibility != View.VISIBLE
-    }
-
-    private fun ensureCursorInitialized() {
-        val w = rootContainer.width
-        val h = rootContainer.height
-        if (w <= 0 || h <= 0) return
-        if (!cursorInitialized) {
-            cursorX = w * 0.5f
-            cursorY = h * 0.5f
-            cursorInitialized = true
-        } else {
-            cursorX = cursorX.coerceIn(0f, w.toFloat())
-            cursorY = cursorY.coerceIn(0f, h.toFloat())
-        }
-        cursorOverlay.updatePosition(cursorX, cursorY)
-    }
-
-    private fun showVirtualCursor() {
-        cursorOverlay.visibility = View.VISIBLE
-        cursorOverlay.bringToFront()
-        scheduleCursorAutoHide()
-    }
-
-    private fun hideVirtualCursor() {
-        hideCursorRunnable?.let { mainHandler.removeCallbacks(it) }
-        hideCursorRunnable = null
-        cursorOverlay.visibility = View.GONE
-    }
-
-    private fun scheduleCursorAutoHide() {
-        hideCursorRunnable?.let { mainHandler.removeCallbacks(it) }
-        val task = Runnable { cursorOverlay.visibility = View.GONE }
-        hideCursorRunnable = task
-        mainHandler.postDelayed(task, CURSOR_HIDE_DELAY_MS)
-    }
-
-    private fun computeMoveStep(keyCode: Int): Float {
-        val now = SystemClock.uptimeMillis()
-        val density = resources.displayMetrics.density
-        if (keyCode == lastMoveKeyCode && now - lastMoveKeyTimeMs < 260L) {
-            consecutiveMoves = min(consecutiveMoves + 1, 14)
-        } else {
-            consecutiveMoves = 0
-        }
-        lastMoveKeyCode = keyCode
-        lastMoveKeyTimeMs = now
-        // 点按精细移动（18dp），长按平滑加速到 44dp
-        val baseDp = 18f + consecutiveMoves * 2f
-        return baseDp * density
-    }
-
-    private fun moveVirtualCursor(keyCode: Int) {
-        val w = rootContainer.width.toFloat()
-        val h = rootContainer.height.toFloat()
-        if (w <= 0f || h <= 0f) return
-        ensureCursorInitialized()
-
-        val step = computeMoveStep(keyCode)
-        val edgeMargin = 48f * resources.displayMetrics.density
-
-        when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_UP -> {
-                if (cursorY <= edgeMargin) {
-                    performPageScroll(scrollDown = false)
-                }
-                cursorY = max(4f, cursorY - step)
-            }
-            KeyEvent.KEYCODE_DPAD_DOWN -> {
-                if (cursorY >= h - edgeMargin) {
-                    performPageScroll(scrollDown = true)
-                }
-                cursorY = min(h - 4f, cursorY + step)
-            }
-            KeyEvent.KEYCODE_DPAD_LEFT -> {
-                cursorX = max(4f, cursorX - step)
-            }
-            KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                cursorX = min(w - 4f, cursorX + step)
-            }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(TvUi.BG_ROOT)
+            setPadding(pad, TvUi.dp(this, 14), pad, TvUi.dp(this, 12))
         }
 
-        cursorOverlay.updatePosition(cursorX, cursorY)
-        showVirtualCursor()
-    }
-
-    /** 在光标当前位置向 GeckoView 派发一次真实的触摸点击事件 */
-    private fun dispatchVirtualClick() {
-        val gv = geckoView ?: return
-        ensureCursorInitialized()
-        showVirtualCursor()
-
-        val x = cursorX
-        val y = cursorY
-        val downTime = SystemClock.uptimeMillis()
-
-        val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0).apply {
-            source = InputDevice.SOURCE_TOUCHSCREEN
+        // 顶部栏：品牌名 + 导航 Tab
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        gv.dispatchTouchEvent(downEvent)
-        downEvent.recycle()
 
-        cursorOverlay.flashClick()
-
-        mainHandler.postDelayed({
-            val upTime = SystemClock.uptimeMillis()
-            val upEvent = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x, y, 0).apply {
-                source = InputDevice.SOURCE_TOUCHSCREEN
-            }
-            gv.dispatchTouchEvent(upEvent)
-            upEvent.recycle()
-        }, 45L)
-    }
-
-    /** 模拟手指上下滑动翻页，解决遥控器无法滚动长页面的问题 */
-    private fun performPageScroll(scrollDown: Boolean) {
-        val gv = geckoView ?: return
-        val w = gv.width.toFloat()
-        val h = gv.height.toFloat()
-        if (w <= 0f || h <= 0f) return
-
-        val x = w * 0.5f
-        val startY = if (scrollDown) h * 0.68f else h * 0.32f
-        val endY = if (scrollDown) h * 0.32f else h * 0.68f
-        val steps = 6
-        val downTime = SystemClock.uptimeMillis()
-
-        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, startY, 0).apply {
-            source = InputDevice.SOURCE_TOUCHSCREEN
-        }
-        gv.dispatchTouchEvent(down)
-        down.recycle()
-
-        for (i in 1..steps) {
-            val fraction = i.toFloat() / steps
-            val curY = startY + (endY - startY) * fraction
-            val delay = i * 16L
-            mainHandler.postDelayed({
-                val t = SystemClock.uptimeMillis()
-                val move = MotionEvent.obtain(downTime, t, MotionEvent.ACTION_MOVE, x, curY, 0).apply {
-                    source = InputDevice.SOURCE_TOUCHSCREEN
-                }
-                gv.dispatchTouchEvent(move)
-                move.recycle()
-                if (i == steps) {
-                    val up = MotionEvent.obtain(downTime, t + 10L, MotionEvent.ACTION_UP, x, curY, 0).apply {
-                        source = InputDevice.SOURCE_TOUCHSCREEN
-                    }
-                    gv.dispatchTouchEvent(up)
-                    up.recycle()
-                }
-            }, delay)
-        }
-    }
-
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (virtualMouseEnabled && isWebInteractive()) {
-            when (event.keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP,
-                KeyEvent.KEYCODE_DPAD_DOWN,
-                KeyEvent.KEYCODE_DPAD_LEFT,
-                KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if (event.action == KeyEvent.ACTION_DOWN) {
-                        moveVirtualCursor(event.keyCode)
-                    }
-                    return true
-                }
-                KeyEvent.KEYCODE_DPAD_CENTER,
-                KeyEvent.KEYCODE_ENTER -> {
-                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                        dispatchVirtualClick()
-                    }
-                    return true
-                }
-            }
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
-    // ==================== 界面覆盖层与菜单 ====================
-
-    private fun createLoadingOverlay(): LinearLayout {
-        val density = resources.displayMetrics.density
-        val pad = (32 * density).toInt()
-        val gap = (14 * density).toInt()
-
-        val titleView = TextView(this).apply {
+        val brand = TextView(this).apply {
             text = "LibreTV"
-            setTextColor(Color.WHITE)
-            textSize = 28f
-            gravity = Gravity.CENTER
+            setTextColor(TvUi.TEXT_PRIMARY)
+            textSize = 22f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, TvUi.dp(this@MainActivity, 18), 0)
+        }
+        topRow.addView(brand)
+
+        val tabScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFocusable = false
+        }
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
 
-        loadingStatusView = TextView(this).apply {
-            text = "正在连接服务器..."
-            setTextColor(Color.parseColor("#E4E4E7"))
+        Tab.values().forEach { tab ->
+            val btn = Button(this).apply {
+                text = tab.label
+                isAllCaps = false
+                textSize = 14f
+                setTextColor(TvUi.TEXT_PRIMARY)
+                background = TvUi.tvButtonBg(this@MainActivity, active = tab == currentTab)
+                setPadding(TvUi.dp(this@MainActivity, 14), TvUi.dp(this@MainActivity, 8), TvUi.dp(this@MainActivity, 14), TvUi.dp(this@MainActivity, 8))
+                minHeight = 0
+                minimumHeight = 0
+                minWidth = 0
+                minimumWidth = 0
+                isFocusable = true
+                TvUi.attachFocusScale(this, 1.06f)
+                setOnClickListener { onTabClicked(tab) }
+            }
+            tabButtons[tab] = btn
+            tabRow.addView(btn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = gap })
+        }
+        tabScroll.addView(tabRow)
+        topRow.addView(tabScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(topRow)
+
+        // 次级状态/快捷操作栏（例如搜索关键词、清空历史、加载更多）
+        actionBarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, TvUi.dp(this@MainActivity, 10), 0, TvUi.dp(this@MainActivity, 8))
+        }
+        statusBanner = TextView(this).apply {
+            setTextColor(TvUi.TEXT_SECONDARY)
+            textSize = 13f
+            text = "正在连接 ${LocalStore.getServerUrl(this@MainActivity)} ..."
+        }
+        actionBarRow.addView(statusBanner, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(actionBarRow)
+
+        // 内容区（海报网格 + 加载中 + 空态）
+        val contentFrame = FrameLayout(this)
+
+        val spanCount = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) 5 else 3
+        adapter = PosterAdapter(currentCards) { card -> onCardClicked(card) }
+        recyclerView = RecyclerView(this).apply {
+            layoutManager = GridLayoutManager(this@MainActivity, spanCount)
+            adapter = this@MainActivity.adapter
+            clipToPadding = false
+            setPadding(0, TvUi.dp(this@MainActivity, 4), 0, TvUi.dp(this@MainActivity, 24))
+        }
+
+        progressBar = ProgressBar(this).apply {
+            visibility = View.GONE
+        }
+
+        emptyView = TextView(this).apply {
+            setTextColor(TvUi.TEXT_SECONDARY)
             textSize = 16f
             gravity = Gravity.CENTER
-        }
-
-        loadingKernelView = TextView(this).apply {
-            text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})  ·  $ENGINE_LABEL"
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 13f
-            gravity = Gravity.CENTER
-        }
-
-        val changeUrlBtn = Button(this).apply {
-            text = "修改服务器地址"
-            isFocusable = true
-            setOnClickListener { showServerUrlDialog(firstLaunch = false) }
-        }
-
-        val retryBtn = Button(this).apply {
-            text = "重新加载"
-            isFocusable = true
-            setOnClickListener {
-                val url = getServerUrl()
-                if (url.isNotBlank()) loadServerUrl(url) else showServerUrlDialog(firstLaunch = false)
-            }
-        }
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            addView(retryBtn, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = gap })
-            addView(changeUrlBtn, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ))
-        }
-
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#FF0F172A"))
-            setPadding(pad, pad, pad, pad)
-            visibility = View.VISIBLE
-            addView(titleView)
-            addView(loadingStatusView, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = gap })
-            addView(loadingKernelView, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = gap / 2
-                bottomMargin = gap * 2
-            })
-            addView(btnRow)
-        }
-    }
-
-    private fun createErrorOverlay(): LinearLayout {
-        val density = resources.displayMetrics.density
-        val pad = (32 * density).toInt()
-        val gap = (16 * density).toInt()
-
-        val titleView = TextView(this).apply {
-            text = "无法连接到 LibreTV 服务器"
-            setTextColor(Color.WHITE)
-            textSize = 22f
-            gravity = Gravity.CENTER
-        }
-
-        errorDetailView = TextView(this).apply {
-            setTextColor(Color.parseColor("#D4D4D8"))
-            textSize = 15f
-            gravity = Gravity.CENTER
-        }
-
-        val retryButton = Button(this).apply {
-            text = "重试连接"
-            isFocusable = true
-            setOnClickListener {
-                hideErrorOverlay()
-                val url = getServerUrl()
-                if (url.isNotBlank()) loadServerUrl(url) else showServerUrlDialog(firstLaunch = false)
-            }
-        }
-
-        val changeUrlButton = Button(this).apply {
-            text = "修改服务器地址"
-            isFocusable = true
-            setOnClickListener {
-                showServerUrlDialog(firstLaunch = false)
-            }
-        }
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            addView(retryButton, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = gap })
-            addView(changeUrlButton, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ))
-        }
-
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#F509090B"))
-            setPadding(pad, pad, pad, pad)
             visibility = View.GONE
-            addView(titleView)
-            addView(errorDetailView, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = gap / 2
-                bottomMargin = gap
-            })
-            addView(btnRow)
+            setPadding(pad, pad, pad, pad)
+        }
+
+        contentFrame.addView(recyclerView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+        contentFrame.addView(progressBar, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ))
+        contentFrame.addView(emptyView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ))
+
+        root.addView(contentFrame, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            0,
+            1f
+        ))
+
+        return root
+    }
+
+    private fun refreshTabStyles() {
+        tabButtons.forEach { (tab, btn) ->
+            btn.background = TvUi.tvButtonBg(this, active = tab == currentTab)
         }
     }
 
-    private fun showLoadingOverlay(url: String) {
-        hideVirtualCursor()
-        loadingStatusView.text = "正在连接 $url  (0%)"
-        loadingOverlay.visibility = View.VISIBLE
-        loadingOverlay.requestFocus()
+    private fun setActionButtons(vararg buttons: Pair<String, () -> Unit>) {
+        // 保留第 0 个 statusBanner，移除旧的快捷按钮
+        while (actionBarRow.childCount > 1) {
+            actionBarRow.removeViewAt(1)
+        }
+        val gap = TvUi.dp(this, 8)
+        buttons.forEach { (label, action) ->
+            val btn = Button(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(TvUi.TEXT_PRIMARY)
+                background = TvUi.tvButtonBg(this@MainActivity)
+                setPadding(TvUi.dp(this@MainActivity, 12), TvUi.dp(this@MainActivity, 5), TvUi.dp(this@MainActivity, 12), TvUi.dp(this@MainActivity, 5))
+                minHeight = 0
+                minimumHeight = 0
+                isFocusable = true
+                TvUi.attachFocusScale(this, 1.05f)
+                setOnClickListener { action() }
+            }
+            actionBarRow.addView(btn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = gap })
+        }
     }
 
-    private fun hideLoadingOverlay() {
-        loadingOverlay.visibility = View.GONE
-        geckoView?.requestFocus()
-    }
-
-    private fun showErrorOverlay(reason: String) {
-        hideVirtualCursor()
-        val current = getServerUrl()
-        errorDetailView.text =
-            "当前地址：$current\n" +
-            "运行环境：Android ${Build.VERSION.RELEASE} · $ENGINE_LABEL\n" +
-            "原因：$reason\n\n" +
-            "请确认：\n1. 电脑已启动 LibreTV 且与投影仪在同一局域网 Wi-Fi\n" +
-            "2. 按遥控器「菜单键」或长按「返回键」可随时修改服务器地址"
-        errorOverlay.visibility = View.VISIBLE
-        errorOverlay.requestFocus()
-    }
-
-    private fun hideErrorOverlay() {
-        errorOverlay.visibility = View.GONE
-    }
-
-    private fun startLoadTimeout() {
-        cancelLoadTimeout()
-        val task = Runnable {
-            if (!pageLoadedOnce && loadingOverlay.visibility == View.VISIBLE) {
-                geckoSession?.stop()
-                hideLoadingOverlay()
-                showErrorOverlay("连接超时（20 秒未响应），请检查电脑 LibreTV 是否已启动或局域网 IP 是否变动")
+    private fun bootstrapAndLoad() {
+        scope.launch {
+            val server = LocalStore.getServerUrl(this@MainActivity)
+            try {
+                val remoteSources = LibreTvApi.fetchSources(server)
+                if (remoteSources.isNotEmpty()) {
+                    sources = remoteSources
+                    LocalStore.saveSources(this@MainActivity, remoteSources)
+                }
+                statusBanner.text = "已连接 $server · 共 ${sources.size} 个播放源"
+                loadDoubanTab(Tab.MOVIE, append = false)
+            } catch (e: Exception) {
+                statusBanner.text = "连接失败：${e.message}"
+                emptyView.text = "无法连接到 LibreTV 服务器（$server）\n${e.message}\n\n请确认电脑已启动 LibreTV-Launcher，或点击右上角「设置」修改地址"
+                emptyView.visibility = View.VISIBLE
+                setActionButtons(
+                    "重试连接" to { bootstrapAndLoad() },
+                    "修改地址" to { showServerUrlDialog() }
+                )
             }
         }
-        loadTimeoutRunnable = task
-        mainHandler.postDelayed(task, LOAD_TIMEOUT_MS)
     }
 
-    private fun cancelLoadTimeout() {
-        loadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        loadTimeoutRunnable = null
-    }
-
-    private fun getServerUrl(): String {
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getString(KEY_SERVER_URL, null)?.trim()
-        if (!saved.isNullOrEmpty()) return saved
-        return BuildConfig.DEFAULT_SERVER_URL.trim()
-    }
-
-    private fun saveServerUrl(url: String) {
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_SERVER_URL, url)
-            .apply()
-    }
-
-    private fun normalizeServerUrl(raw: String): String {
-        var value = raw.trim()
-        if (value.isEmpty()) return ""
-        if (!value.startsWith("http://", ignoreCase = true) &&
-            !value.startsWith("https://", ignoreCase = true)
-        ) {
-            value = "http://$value"
+    private fun onTabClicked(tab: Tab) {
+        when (tab) {
+            Tab.SETTINGS -> {
+                showSettingsDialog()
+                return
+            }
+            Tab.SEARCH -> {
+                currentTab = Tab.SEARCH
+                refreshTabStyles()
+                showSearchDialog()
+                return
+            }
+            Tab.HISTORY -> {
+                currentTab = Tab.HISTORY
+                refreshTabStyles()
+                showHistoryTab()
+            }
+            Tab.FAVORITES -> {
+                currentTab = Tab.FAVORITES
+                refreshTabStyles()
+                showFavoritesTab()
+            }
+            Tab.MOVIE, Tab.TV, Tab.ANIME, Tab.VARIETY -> {
+                currentTab = tab
+                refreshTabStyles()
+                loadDoubanTab(tab, append = false)
+            }
         }
-        val ipv4WithoutPort = Regex("^https?://\\d{1,3}(\\.\\d{1,3}){3}$", RegexOption.IGNORE_CASE)
-        if (ipv4WithoutPort.matches(value)) {
-            value = "$value:8080"
+    }
+
+    private fun loadDoubanTab(tab: Tab, append: Boolean) {
+        loadJob?.cancel()
+        if (!append) {
+            doubanPageStart = 0
+            currentCards.clear()
+            adapter.notifyDataSetChanged()
         }
-        return value
+        val (type, tag) = when (tab) {
+            Tab.MOVIE -> "movie" to "热门"
+            Tab.TV -> "tv" to "热门"
+            Tab.ANIME -> "tv" to "动漫"
+            Tab.VARIETY -> "tv" to "综艺"
+            else -> "movie" to "热门"
+        }
+
+        progressBar.visibility = View.VISIBLE
+        emptyView.visibility = View.GONE
+        statusBanner.text = "${tab.label} · 加载中..."
+        setActionButtons("加载更多" to { loadDoubanTab(tab, append = true) })
+
+        loadJob = scope.launch {
+            try {
+                val server = LocalStore.getServerUrl(this@MainActivity)
+                val items = LibreTvApi.fetchDouban(server, type, tag, doubanPageStart, 25)
+                doubanPageStart += items.size
+                val cards = items.map { item ->
+                    PosterCard(
+                        title = item.title,
+                        cover = LibreTvApi.proxyUrl(server, item.cover),
+                        badgeTopRight = if (item.rating.isNotBlank()) "★ ${item.rating}" else "",
+                        subtitle = if (item.isTv) "剧集" else "电影",
+                        doubanItem = item
+                    )
+                }
+                val startPos = currentCards.size
+                currentCards.addAll(cards)
+                if (append) adapter.notifyItemRangeInserted(startPos, cards.size)
+                else adapter.notifyDataSetChanged()
+
+                statusBanner.text = "${tab.label} · 已加载 ${currentCards.size} 部（共 ${sources.size} 个可用源）"
+                if (currentCards.isEmpty()) {
+                    emptyView.text = "暂无推荐内容，请按「重试」或直接搜索影片"
+                    emptyView.visibility = View.VISIBLE
+                }
+            } catch (e: Exception) {
+                statusBanner.text = "加载推荐失败：${e.message}"
+                if (currentCards.isEmpty()) {
+                    emptyView.text = "加载推荐失败：${e.message}\n你仍可以直接点击「搜索」找片"
+                    emptyView.visibility = View.VISIBLE
+                }
+            } finally {
+                progressBar.visibility = View.GONE
+            }
+        }
     }
 
-    private fun loadServerUrl(url: String) {
-        pageLoadedOnce = false
-        hideErrorOverlay()
-        showLoadingOverlay(url)
-        startLoadTimeout()
-        geckoSession?.loadUri(url)
+    private fun showSearchDialog() {
+        val input = EditText(this).apply {
+            hint = "输入电影/剧集名称（支持遥控器语音键）"
+            setText(lastSearchKeyword)
+            setSelection(text.length)
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setSingleLine(true)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("搜索影片")
+            .setView(input)
+            .setPositiveButton("搜索") { _, _ ->
+                val kw = input.text.toString().trim()
+                if (kw.isNotEmpty()) performSearch(kw)
+            }
+            .setNegativeButton("取消", null)
+            .create()
+
+        input.setOnEditorActionListener { _, actionId, event ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH ||
+                (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+            ) {
+                val kw = input.text.toString().trim()
+                if (kw.isNotEmpty()) {
+                    dialog.dismiss()
+                    performSearch(kw)
+                }
+                true
+            } else false
+        }
+
+        dialog.show()
     }
 
-    private fun showTvMenuDialog() {
-        val current = getServerUrl().ifBlank { "未设置" }
-        val mouseState = if (virtualMouseEnabled) "开启（方向键移鼠标）" else "关闭（原生方向键）"
-        val items = arrayOf(
-            "遥控器虚拟鼠标：$mouseState",
-            "页面向下滚动",
-            "页面向上滚动",
-            "修改服务器地址（当前：$current）",
-            "刷新当前页面",
-            "返回首页"
+    private fun performSearch(keyword: String) {
+        loadJob?.cancel()
+        lastSearchKeyword = keyword
+        currentCards.clear()
+        adapter.notifyDataSetChanged()
+        progressBar.visibility = View.VISIBLE
+        emptyView.visibility = View.GONE
+        statusBanner.text = "正在聚合搜索「$keyword」..."
+        setActionButtons("重新搜索" to { showSearchDialog() })
+
+        loadJob = scope.launch {
+            try {
+                val server = LocalStore.getServerUrl(this@MainActivity)
+                if (sources.isEmpty()) {
+                    sources = LibreTvApi.fetchSources(server)
+                    LocalStore.saveSources(this@MainActivity, sources)
+                }
+                val list = LibreTvApi.search(server, keyword, sources)
+                val cards = list.map { item ->
+                    PosterCard(
+                        title = item.name,
+                        cover = if (item.pic.isNotBlank()) LibreTvApi.proxyUrl(server, item.pic) else "",
+                        badgeTopRight = item.sourceName,
+                        subtitle = listOf(item.year, item.remarks).filter { it.isNotBlank() }.joinToString(" · "),
+                        searchItem = item
+                    )
+                }
+                currentCards.addAll(cards)
+                adapter.notifyDataSetChanged()
+                statusBanner.text = "搜索「$keyword」· 找到 ${cards.size} 条结果"
+                if (cards.isEmpty()) {
+                    emptyView.text = "未找到「$keyword」相关资源，请换个关键词重试"
+                    emptyView.visibility = View.VISIBLE
+                }
+            } catch (e: Exception) {
+                statusBanner.text = "搜索失败：${e.message}"
+                emptyView.text = "搜索失败：${e.message}"
+                emptyView.visibility = View.VISIBLE
+            } finally {
+                progressBar.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun showHistoryTab() {
+        loadJob?.cancel()
+        progressBar.visibility = View.GONE
+        val history = LocalStore.getHistory(this)
+        val server = LocalStore.getServerUrl(this)
+        currentCards.clear()
+        currentCards.addAll(history.map { h ->
+            val progressText = buildString {
+                if (h.totalEpisodes > 1) append("第${h.episodeIndex + 1}集 ")
+                append(TvUi.formatDuration(h.positionMs))
+                if (h.durationMs > 0) append("/${TvUi.formatDuration(h.durationMs)}")
+            }
+            PosterCard(
+                title = h.title,
+                cover = if (h.pic.isNotBlank()) LibreTvApi.proxyUrl(server, h.pic) else "",
+                badgeTopRight = h.sourceName,
+                subtitle = progressText,
+                historyItem = h
+            )
+        })
+        adapter.notifyDataSetChanged()
+        statusBanner.text = "观看历史 · 共 ${history.size} 条（点击直接续播）"
+        setActionButtons(
+            "清空历史" to {
+                AlertDialog.Builder(this)
+                    .setTitle("清空观看历史")
+                    .setMessage("确定要清空全部观看历史与播放进度吗？")
+                    .setPositiveButton("确定") { _, _ ->
+                        LocalStore.clearHistory(this)
+                        showHistoryTab()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
         )
+        if (history.isEmpty()) {
+            emptyView.text = "暂无观看历史，看过的影片会自动记录在这里"
+            emptyView.visibility = View.VISIBLE
+        } else {
+            emptyView.visibility = View.GONE
+        }
+    }
+
+    private fun showFavoritesTab() {
+        loadJob?.cancel()
+        progressBar.visibility = View.GONE
+        val favs = LocalStore.getFavorites(this)
+        val server = LocalStore.getServerUrl(this)
+        currentCards.clear()
+        currentCards.addAll(favs.map { f ->
+            PosterCard(
+                title = f.title,
+                cover = if (f.pic.isNotBlank()) LibreTvApi.proxyUrl(server, f.pic) else "",
+                badgeTopRight = f.sourceName,
+                subtitle = listOf(f.year, f.remarks).filter { it.isNotBlank() }.joinToString(" · "),
+                favoriteItem = f
+            )
+        })
+        adapter.notifyDataSetChanged()
+        statusBanner.text = "我的收藏 · 共 ${favs.size} 部"
+        setActionButtons()
+        if (favs.isEmpty()) {
+            emptyView.text = "暂无收藏影片，在影片详情页或播放菜单点击「收藏」即可加入"
+            emptyView.visibility = View.VISIBLE
+        } else {
+            emptyView.visibility = View.GONE
+        }
+    }
+
+    private fun onCardClicked(card: PosterCard) {
+        when {
+            card.searchItem != null -> {
+                val s = card.searchItem
+                openDetail(
+                    sourceKey = s.sourceKey,
+                    sourceName = s.sourceName,
+                    sourceUrl = s.sourceUrl.ifBlank { sources.firstOrNull { it.key == s.sourceKey }?.url ?: "" },
+                    vodId = s.vodId,
+                    title = s.name,
+                    cover = s.pic,
+                    remarks = s.remarks,
+                    year = s.year
+                )
+            }
+            card.historyItem != null -> {
+                val h = card.historyItem
+                openDetail(
+                    sourceKey = h.sourceKey,
+                    sourceName = h.sourceName,
+                    sourceUrl = h.sourceUrl.ifBlank { sources.firstOrNull { it.key == h.sourceKey }?.url ?: "" },
+                    vodId = h.vodId,
+                    title = h.title,
+                    cover = h.pic,
+                    remarks = "",
+                    year = ""
+                )
+            }
+            card.favoriteItem != null -> {
+                val f = card.favoriteItem
+                openDetail(
+                    sourceKey = f.sourceKey,
+                    sourceName = f.sourceName,
+                    sourceUrl = f.sourceUrl.ifBlank { sources.firstOrNull { it.key == f.sourceKey }?.url ?: "" },
+                    vodId = f.vodId,
+                    title = f.title,
+                    cover = f.pic,
+                    remarks = f.remarks,
+                    year = f.year
+                )
+            }
+            card.doubanItem != null -> {
+                // 豆瓣卡片：自动在所有已配置源里搜索匹配该片，直接进详情页
+                resolveDoubanAndOpen(card.doubanItem)
+            }
+        }
+    }
+
+    private fun resolveDoubanAndOpen(item: DoubanItem) {
+        Toast.makeText(this, "正在匹配「${item.title}」的播放源...", Toast.LENGTH_SHORT).show()
+        progressBar.visibility = View.VISIBLE
+        scope.launch {
+            try {
+                val server = LocalStore.getServerUrl(this@MainActivity)
+                if (sources.isEmpty()) {
+                    sources = LibreTvApi.fetchSources(server)
+                    LocalStore.saveSources(this@MainActivity, sources)
+                }
+                val results = LibreTvApi.search(server, item.title, sources)
+                val trimmed = item.title.trim()
+                val best = results.firstOrNull { it.name.trim() == trimmed }
+                    ?: results.firstOrNull { it.name.trim().startsWith(trimmed) }
+                    ?: results.firstOrNull()
+
+                if (best == null) {
+                    Toast.makeText(this@MainActivity, "暂未找到「${item.title}」的可用播放源", Toast.LENGTH_LONG).show()
+                } else {
+                    openDetail(
+                        sourceKey = best.sourceKey,
+                        sourceName = best.sourceName,
+                        sourceUrl = best.sourceUrl.ifBlank { sources.firstOrNull { it.key == best.sourceKey }?.url ?: "" },
+                        vodId = best.vodId,
+                        title = best.name.ifBlank { item.title },
+                        cover = best.pic.ifBlank { item.cover },
+                        remarks = best.remarks,
+                        year = best.year
+                    )
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this@MainActivity, "匹配播放源失败：${e.message}", Toast.LENGTH_LONG).show()
+            } finally {
+                progressBar.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun openDetail(
+        sourceKey: String,
+        sourceName: String,
+        sourceUrl: String,
+        vodId: String,
+        title: String,
+        cover: String,
+        remarks: String,
+        year: String
+    ) {
+        val intent = Intent(this, DetailActivity::class.java).apply {
+            putExtra("sourceKey", sourceKey)
+            putExtra("sourceName", sourceName)
+            putExtra("sourceUrl", sourceUrl)
+            putExtra("vodId", vodId)
+            putExtra("title", title)
+            putExtra("cover", cover)
+            putExtra("remarks", remarks)
+            putExtra("year", year)
+        }
+        startActivity(intent)
+    }
+
+    private fun showSettingsDialog() {
+        val pref = LocalStore.getPlayerPrefs(this)
+        val cacheMb = String.format(Locale.US, "%.1f MB", LocalStore.getCacheSizeBytes(this) / (1024.0 * 1024.0))
+        val server = LocalStore.getServerUrl(this)
+
+        val items = arrayOf(
+            "服务器地址：$server",
+            "自动连播下一集：${if (pref.autoPlayNext) "开启" else "关闭"}",
+            "默认跳过片头：${if (pref.skipIntroSec > 0) "${pref.skipIntroSec} 秒" else "关闭"}",
+            "默认跳过片尾：${if (pref.skipOutroSec > 0) "提前 ${pref.skipOutroSec} 秒切集" else "关闭"}",
+            "默认倍速：${pref.defaultSpeed}x",
+            "清理海报图片缓存（当前占用：$cacheMb）",
+            "关于缓存位置说明"
+        )
+
         AlertDialog.Builder(this)
-            .setTitle("LibreTV 菜单")
+            .setTitle("LibreTV 设置（v${BuildConfig.VERSION_NAME}）")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> {
-                        virtualMouseEnabled = !virtualMouseEnabled
-                        if (virtualMouseEnabled) {
-                            ensureCursorInitialized()
-                            showVirtualCursor()
-                            Toast.makeText(this, "已开启遥控器虚拟鼠标（方向键移动，确认键点击）", Toast.LENGTH_SHORT).show()
-                        } else {
-                            hideVirtualCursor()
-                            Toast.makeText(this, "已切换为原生方向键模式", Toast.LENGTH_SHORT).show()
-                        }
+                    0 -> showServerUrlDialog()
+                    1 -> {
+                        LocalStore.savePlayerPrefs(this, pref.copy(autoPlayNext = !pref.autoPlayNext))
+                        Toast.makeText(this, "已更新自动连播设置", Toast.LENGTH_SHORT).show()
+                        showSettingsDialog()
                     }
-                    1 -> performPageScroll(scrollDown = true)
-                    2 -> performPageScroll(scrollDown = false)
-                    3 -> showServerUrlDialog(firstLaunch = false)
+                    2 -> {
+                        val options = arrayOf("关闭 (0秒)", "30 秒", "60 秒", "90 秒", "120 秒")
+                        val values = intArrayOf(0, 30, 60, 90, 120)
+                        AlertDialog.Builder(this)
+                            .setTitle("默认跳过片头")
+                            .setItems(options) { _, i ->
+                                LocalStore.savePlayerPrefs(this, pref.copy(skipIntroSec = values[i]))
+                                showSettingsDialog()
+                            }.show()
+                    }
+                    3 -> {
+                        val options = arrayOf("关闭 (0秒)", "提前 60 秒", "提前 90 秒", "提前 120 秒", "提前 150 秒")
+                        val values = intArrayOf(0, 60, 90, 120, 150)
+                        AlertDialog.Builder(this)
+                            .setTitle("默认跳过片尾")
+                            .setItems(options) { _, i ->
+                                LocalStore.savePlayerPrefs(this, pref.copy(skipOutroSec = values[i]))
+                                showSettingsDialog()
+                            }.show()
+                    }
                     4 -> {
-                        hideErrorOverlay()
-                        geckoSession?.reload()
+                        val options = arrayOf("0.75x", "1.0x（正常）", "1.25x", "1.5x", "2.0x")
+                        val values = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+                        AlertDialog.Builder(this)
+                            .setTitle("默认播放倍速")
+                            .setItems(options) { _, i ->
+                                LocalStore.savePlayerPrefs(this, pref.copy(defaultSpeed = values[i]))
+                                showSettingsDialog()
+                            }.show()
                     }
                     5 -> {
-                        val url = getServerUrl()
-                        if (url.isNotBlank()) loadServerUrl(url)
+                        LocalStore.clearAllCache(this)
+                        Toast.makeText(this, "已清理全部本地缓存", Toast.LENGTH_SHORT).show()
+                        showSettingsDialog()
+                    }
+                    6 -> {
+                        AlertDialog.Builder(this)
+                            .setTitle("投影仪缓存存储说明")
+                            .setMessage(
+                                "1. 视频播放缓冲：全部在投影仪内存（RAM）中动态流式缓冲，退出播放即自动释放，不会把电影写入闪存占满空间。\n\n" +
+                                "2. 封面图片缓存：保存在应用专属缓存目录（${cacheDir.absolutePath}），上限约 40MB 自动淘汰，可随时点击「清理缓存」清空。\n\n" +
+                                "3. 历史记录与收藏：仅占几 KB 文本，保存在本机应用配置中。"
+                            )
+                            .setPositiveButton("知道了", null)
+                            .show()
                     }
                 }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun showServerUrlDialog() {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            hint = "例如 192.168.1.5:8080"
+            setText(LocalStore.getServerUrl(this@MainActivity))
+            setSelection(text.length)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("修改电脑端服务器地址")
+            .setView(input)
+            .setPositiveButton("保存并重连") { _, _ ->
+                val saved = LocalStore.saveServerUrl(this, input.text.toString())
+                if (saved.isNotEmpty()) bootstrapAndLoad()
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    private fun showServerUrlDialog(firstLaunch: Boolean) {
-        val input = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            hint = "例如 192.168.1.5:8080"
-            setText(getServerUrl())
-            setSelection(text.length)
-        }
-
-        val builder = AlertDialog.Builder(this)
-            .setTitle("设置 LibreTV 服务器地址")
-            .setMessage("请输入运行 LibreTV 的局域网电脑 IP（默认端口 8080），以后按遥控器「菜单键」或长按「返回键」可随时修改：")
-            .setView(input)
-            .setPositiveButton("确定") { _, _ ->
-                val normalized = normalizeServerUrl(input.text.toString())
-                if (normalized.isEmpty()) {
-                    Toast.makeText(this, "地址不能为空", Toast.LENGTH_SHORT).show()
-                    if (firstLaunch) showServerUrlDialog(firstLaunch = true)
-                    return@setPositiveButton
-                }
-                saveServerUrl(normalized)
-                loadServerUrl(normalized)
-            }
-
-        if (!firstLaunch) {
-            builder.setNegativeButton("取消", null)
-        } else {
-            builder.setCancelable(false)
-        }
-
-        builder.show()
-    }
-
-    override fun onKeyLongPress(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            showTvMenuDialog()
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_MENU) {
+            showSettingsDialog()
             return true
         }
-        return super.onKeyLongPress(keyCode, event)
-    }
-
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        when (keyCode) {
-            KeyEvent.KEYCODE_MENU,
-            KeyEvent.KEYCODE_SETTINGS,
-            KeyEvent.KEYCODE_INFO,
-            KeyEvent.KEYCODE_BOOKMARK -> {
-                showTvMenuDialog()
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (currentTab != Tab.MOVIE) {
+                onTabClicked(Tab.MOVIE)
+                tabButtons[Tab.MOVIE]?.requestFocus()
                 return true
             }
-            KeyEvent.KEYCODE_BACK -> {
-                event?.startTracking()
-                if (isVideoFullscreen) {
-                    geckoSession?.exitFullScreen()
-                    return true
-                }
-                if (::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE) {
-                    hideErrorOverlay()
-                    return true
-                }
-                if (canGoBackState) {
-                    geckoSession?.goBack()
-                    return true
-                }
-                val now = System.currentTimeMillis()
-                if (now - lastBackPressedMs < EXIT_INTERVAL_MS) {
-                    finish()
-                } else {
-                    lastBackPressedMs = now
-                    Toast.makeText(this, "再按一次返回键退出（菜单键或长按返回开菜单）", Toast.LENGTH_SHORT).show()
-                }
-                return true
+            val now = System.currentTimeMillis()
+            if (now - lastBackPressedMs < 2000L) {
+                finish()
+            } else {
+                lastBackPressedMs = now
+                Toast.makeText(this, "再按一次返回键退出 LibreTV", Toast.LENGTH_SHORT).show()
             }
+            return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) applyImmersiveFullscreen()
-    }
+    // ==================== 海报卡片适配器 ====================
 
-    @Suppress("DEPRECATION")
-    private fun applyImmersiveFullscreen() {
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                window.insetsController?.let { controller ->
-                    controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-                    controller.systemBarsBehavior =
-                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    private class PosterAdapter(
+        private val items: List<PosterCard>,
+        private val onClick: (PosterCard) -> Unit
+    ) : RecyclerView.Adapter<PosterAdapter.VH>() {
+
+        class VH(
+            val container: LinearLayout,
+            val image: ImageView,
+            val badge: TextView,
+            val title: TextView,
+            val subtitle: TextView
+        ) : RecyclerView.ViewHolder(container)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val ctx = parent.context
+            val margin = TvUi.dp(ctx, 7)
+
+            val card = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                background = TvUi.tvCardBg(ctx)
+                setPadding(TvUi.dp(ctx, 6), TvUi.dp(ctx, 6), TvUi.dp(ctx, 6), TvUi.dp(ctx, 8))
+                isFocusable = true
+                isClickable = true
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(margin, margin, margin, margin) }
+                TvUi.attachFocusScale(this, 1.05f)
+            }
+
+            val posterFrame = FrameLayout(ctx)
+            val posterHeight = TvUi.dp(ctx, 185)
+            val image = ImageView(ctx).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(Color.parseColor("#27272A"))
+            }
+            val badge = TextView(ctx).apply {
+                textSize = 11f
+                setTextColor(Color.WHITE)
+                background = TvUi.roundedBg(ctx, Color.parseColor("#CC1E3A8A"), radiusDp = 4)
+                setPadding(TvUi.dp(ctx, 6), TvUi.dp(ctx, 2), TvUi.dp(ctx, 6), TvUi.dp(ctx, 2))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            posterFrame.addView(image, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, posterHeight))
+            posterFrame.addView(badge, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = TvUi.dp(ctx, 6)
+                marginEnd = TvUi.dp(ctx, 6)
+            })
+
+            val title = TextView(ctx).apply {
+                setTextColor(TvUi.TEXT_PRIMARY)
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(TvUi.dp(ctx, 2), TvUi.dp(ctx, 6), TvUi.dp(ctx, 2), 0)
+            }
+
+            val subtitle = TextView(ctx).apply {
+                setTextColor(TvUi.TEXT_SECONDARY)
+                textSize = 11f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(TvUi.dp(ctx, 2), TvUi.dp(ctx, 2), TvUi.dp(ctx, 2), 0)
+            }
+
+            card.addView(posterFrame)
+            card.addView(title)
+            card.addView(subtitle)
+
+            return VH(card, image, badge, title, subtitle)
+        }
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            val item = items[position]
+            holder.title.text = item.title
+            holder.subtitle.text = item.subtitle
+            holder.subtitle.visibility = if (item.subtitle.isBlank()) View.GONE else View.VISIBLE
+            holder.badge.text = item.badgeTopRight
+            holder.badge.visibility = if (item.badgeTopRight.isBlank()) View.GONE else View.VISIBLE
+
+            if (item.cover.isNotBlank()) {
+                holder.image.load(item.cover) {
+                    crossfade(true)
                 }
             } else {
-                window.decorView.systemUiVisibility = (
-                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                        or View.SYSTEM_UI_FLAG_FULLSCREEN
-                    )
+                holder.image.setImageDrawable(null)
             }
+
+            holder.container.setOnClickListener { onClick(item) }
         }
-    }
 
-    override fun onDestroy() {
-        cancelLoadTimeout()
-        hideVirtualCursor()
-        geckoSession?.close()
-        geckoSession = null
-        geckoView = null
-        super.onDestroy()
-    }
-}
-
-/**
- * 覆盖在 GeckoView 上方的轻量虚拟鼠标指针（不拦截触摸事件）：
- * 白色箭头 + 蓝色高亮描边，点击时短暂闪烁波纹反馈。
- */
-private class CursorOverlayView(context: Context) : View(context) {
-    private var xPos = 0f
-    private var yPos = 0f
-    private var clicking = false
-    private val density = resources.displayMetrics.density
-
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        style = Paint.Style.FILL
-    }
-    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#2563EB")
-        style = Paint.Style.STROKE
-        strokeWidth = 2.5f * density
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val clickRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#993B82F6")
-        style = Paint.Style.STROKE
-        strokeWidth = 3f * density
-    }
-    private val arrowPath = Path()
-
-    init {
-        isClickable = false
-        isFocusable = false
-    }
-
-    fun updatePosition(x: Float, y: Float) {
-        xPos = x
-        yPos = y
-        invalidate()
-    }
-
-    fun flashClick() {
-        clicking = true
-        invalidate()
-        postDelayed({
-            clicking = false
-            invalidate()
-        }, 160L)
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val s = 18f * density
-        if (clicking) {
-            canvas.drawCircle(xPos, yPos, 14f * density, clickRingPaint)
-        }
-        arrowPath.reset()
-        arrowPath.moveTo(xPos, yPos)
-        arrowPath.lineTo(xPos, yPos + s * 1.15f)
-        arrowPath.lineTo(xPos + s * 0.34f, yPos + s * 0.85f)
-        arrowPath.lineTo(xPos + s * 0.62f, yPos + s * 1.32f)
-        arrowPath.lineTo(xPos + s * 0.82f, yPos + s * 1.20f)
-        arrowPath.lineTo(xPos + s * 0.54f, yPos + s * 0.75f)
-        arrowPath.lineTo(xPos + s * 0.92f, yPos + s * 0.75f)
-        arrowPath.close()
-
-        canvas.drawPath(arrowPath, fillPaint)
-        canvas.drawPath(arrowPath, strokePaint)
+        override fun getItemCount(): Int = items.size
     }
 }
