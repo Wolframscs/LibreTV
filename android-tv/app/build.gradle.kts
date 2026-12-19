@@ -16,8 +16,13 @@ android {
         applicationId = "com.libretv.tv"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
+
+        ndk {
+            // 覆盖 32 位 Android 9 投影仪（armeabi-v7a）与 64 位设备（arm64-v8a）
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
 
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"$escapedServerUrl\"")
     }
@@ -42,4 +47,8 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+}
+
+dependencies {
+    implementation("org.mozilla.geckoview:geckoview:130.0.20240829075237")
 }

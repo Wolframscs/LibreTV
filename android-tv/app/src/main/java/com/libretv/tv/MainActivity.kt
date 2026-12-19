@@ -1,6 +1,5 @@
 package com.libretv.tv
 
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
@@ -18,20 +17,17 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.webkit.ConsoleMessage
-import android.webkit.CookieManager
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.WebRequestError
 
 class MainActivity : Activity() {
 
@@ -39,26 +35,25 @@ class MainActivity : Activity() {
         private const val PREFS_NAME = "libretv_prefs"
         private const val KEY_SERVER_URL = "server_url"
         private const val EXIT_INTERVAL_MS = 2000L
-        private const val LOAD_TIMEOUT_MS = 15_000L
+        private const val LOAD_TIMEOUT_MS = 20_000L
+        private const val ENGINE_LABEL = "GeckoView 130（内置现代内核）"
     }
 
     private lateinit var rootContainer: FrameLayout
-    private var webView: WebView? = null
-    private lateinit var fullscreenContainer: FrameLayout
     private lateinit var loadingOverlay: LinearLayout
     private lateinit var loadingStatusView: TextView
     private lateinit var loadingKernelView: TextView
     private lateinit var errorOverlay: LinearLayout
     private lateinit var errorDetailView: TextView
 
+    private var geckoView: GeckoView? = null
+    private var geckoSession: GeckoSession? = null
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var loadTimeoutRunnable: Runnable? = null
     private var pageLoadedOnce = false
-    private var lastJsError: String = ""
-    private var webViewKernelInfo: String = "检测中..."
-
-    private var customView: View? = null
-    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var canGoBackState = false
+    private var isVideoFullscreen = false
     private var lastBackPressedMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -72,21 +67,9 @@ class MainActivity : Activity() {
                 setBackgroundColor(Color.parseColor("#0F172A"))
             }
 
-            fullscreenContainer = FrameLayout(this).apply {
-                setBackgroundColor(Color.BLACK)
-                visibility = View.GONE
-            }
             loadingOverlay = createLoadingOverlay()
             errorOverlay = createErrorOverlay()
 
-            // 先渲染纯原生加载界面，绝不在 setContentView 之前创建 WebView（避免投影仪 WebView 阻塞导致纯黑屏）
-            rootContainer.addView(
-                fullscreenContainer,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            )
             rootContainer.addView(
                 loadingOverlay,
                 FrameLayout.LayoutParams(
@@ -103,14 +86,13 @@ class MainActivity : Activity() {
             )
 
             setContentView(rootContainer)
-            loadingStatusView.text = "步骤 1/3：正在检测系统 WebView 组件..."
-            loadingKernelView.text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+            loadingStatusView.text = "正在启动内置浏览器内核..."
+            loadingKernelView.text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})  ·  $ENGINE_LABEL"
 
-            // 必须在 setContentView 之后再设置沉浸式全屏，并延迟初始化 WebView，确保首帧立刻可见
             rootContainer.post { applyImmersiveFullscreen() }
-            mainHandler.postDelayed({ initWebViewAndStart() }, 250L)
+            mainHandler.postDelayed({ initGeckoAndStart() }, 150L)
         } catch (t: Throwable) {
-            showFatalScreen("onCreate 异常", t)
+            showFatalScreen("启动异常", t)
         }
     }
 
@@ -125,30 +107,94 @@ class MainActivity : Activity() {
         setContentView(errorView)
     }
 
-    private fun initWebViewAndStart() {
+    private fun initGeckoAndStart() {
         try {
-            // 先检测系统是否安装了 WebView 包（Android 8.0+）
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val pkg = runCatching { WebView.getCurrentWebViewPackage() }.getOrNull()
-                if (pkg == null) {
-                    hideLoadingOverlay()
-                    showErrorOverlay("当前投影仪系统未安装 Android System WebView 组件，无法运行网页内核。")
-                    return
+            val runtime = GeckoRuntime.getDefault(this)
+            val session = GeckoSession()
+
+            session.navigationDelegate = object : GeckoSession.NavigationDelegate {
+                override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
+                    canGoBackState = canGoBack
                 }
-                webViewKernelInfo = "${pkg.packageName} (${pkg.versionName})"
-                loadingKernelView.text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n组件：$webViewKernelInfo"
+
+                override fun onLoadError(
+                    session: GeckoSession,
+                    uri: String?,
+                    error: WebRequestError
+                ): GeckoResult<String>? {
+                    mainHandler.post {
+                        cancelLoadTimeout()
+                        hideLoadingOverlay()
+                        showErrorOverlay("加载失败（category=${error.category}, code=${error.code}）")
+                    }
+                    return null
+                }
             }
 
-            loadingStatusView.text = "步骤 2/3：正在初始化 WebView 内核..."
-            val wv = createWebView()
-            webView = wv
-            val uaKernel = extractKernelVersion(wv.settings.userAgentString)
-            webViewKernelInfo = if (webViewKernelInfo.startsWith("检测")) uaKernel else "$uaKernel · $webViewKernelInfo"
-            loadingKernelView.text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n内核：$webViewKernelInfo"
+            session.progressDelegate = object : GeckoSession.ProgressDelegate {
+                override fun onProgressChange(session: GeckoSession, progress: Int) {
+                    mainHandler.post {
+                        if (loadingOverlay.visibility == View.VISIBLE) {
+                            loadingStatusView.text = "正在连接 ${getServerUrl()}  ($progress%)"
+                        }
+                    }
+                }
 
-            // 将 WebView 放在最底层（loadingOverlay 之下）
+                override fun onPageStop(session: GeckoSession, success: Boolean) {
+                    mainHandler.post {
+                        if (success) {
+                            pageLoadedOnce = true
+                            cancelLoadTimeout()
+                            hideLoadingOverlay()
+                            applyImmersiveFullscreen()
+                        }
+                    }
+                }
+            }
+
+            session.contentDelegate = object : GeckoSession.ContentDelegate {
+                override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
+                    mainHandler.post {
+                        isVideoFullscreen = fullScreen
+                        requestedOrientation = if (fullScreen) {
+                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        } else {
+                            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                        applyImmersiveFullscreen()
+                    }
+                }
+            }
+
+            session.permissionDelegate = object : GeckoSession.PermissionDelegate {
+                override fun onContentPermissionRequest(
+                    session: GeckoSession,
+                    perm: GeckoSession.PermissionDelegate.ContentPermission
+                ): GeckoResult<Int>? {
+                    return when (perm.permission) {
+                        GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE,
+                        GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE -> {
+                            GeckoResult.fromValue(
+                                GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
+                            )
+                        }
+                        else -> super.onContentPermissionRequest(session, perm)
+                    }
+                }
+            }
+
+            session.open(runtime)
+            val gv = GeckoView(this).apply {
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setSession(session)
+            }
+
+            geckoSession = session
+            geckoView = gv
+
             rootContainer.addView(
-                wv,
+                gv,
                 0,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -156,7 +202,6 @@ class MainActivity : Activity() {
                 )
             )
 
-            loadingStatusView.text = "步骤 3/3：准备连接服务器..."
             val savedUrl = getServerUrl()
             if (savedUrl.isBlank()) {
                 hideLoadingOverlay()
@@ -166,130 +211,7 @@ class MainActivity : Activity() {
             }
         } catch (t: Throwable) {
             hideLoadingOverlay()
-            showErrorOverlay("WebView 初始化失败：${t.javaClass.simpleName}: ${t.message}")
-        }
-    }
-
-    private fun extractKernelVersion(ua: String?): String {
-        if (ua.isNullOrBlank()) return "未知"
-        val match = Regex("Chrome/([0-9.]+)").find(ua)
-        return if (match != null) "Chrome ${match.groupValues[1]}" else ua.take(60)
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun createWebView(): WebView {
-        return WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#09090B"))
-            isFocusable = true
-            isFocusableInTouchMode = true
-            isVerticalScrollBarEnabled = true
-            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                mediaPlaybackRequiresUserGesture = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                useWideViewPort = true
-                loadWithOverviewMode = true
-                builtInZoomControls = false
-                displayZoomControls = false
-                allowFileAccess = true
-                cacheMode = WebSettings.LOAD_DEFAULT
-            }
-
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): Boolean {
-                    val target = request?.url?.toString() ?: return false
-                    return if (target.startsWith("http://") || target.startsWith("https://")) {
-                        false
-                    } else {
-                        true
-                    }
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    pageLoadedOnce = true
-                    cancelLoadTimeout()
-                    hideLoadingOverlay()
-                    applyImmersiveFullscreen()
-                    // 若页面加载完但捕获到了严重 JS 语法错（旧版 WebView 常见），给出提示
-                    if (lastJsError.contains("SyntaxError", ignoreCase = true)) {
-                        showErrorOverlay("投影仪内置 WebView 版本过旧，无法解析页面脚本。\nJS 报错：$lastJsError")
-                    }
-                }
-
-                override fun onReceivedError(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                    error: WebResourceError?
-                ) {
-                    super.onReceivedError(view, request, error)
-                    if (request?.isForMainFrame == true) {
-                        cancelLoadTimeout()
-                        hideLoadingOverlay()
-                        val code = error?.errorCode ?: 0
-                        val reason = error?.description?.toString() ?: "无法连接到服务器"
-                        showErrorOverlay("$reason (code=$code)")
-                    }
-                }
-            }
-
-            webChromeClient = object : WebChromeClient() {
-                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                    super.onProgressChanged(view, newProgress)
-                    if (loadingOverlay.visibility == View.VISIBLE) {
-                        loadingStatusView.text = "正在连接 ${getServerUrl()}  ($newProgress%)"
-                    }
-                    if (newProgress >= 90 && pageLoadedOnce) {
-                        hideLoadingOverlay()
-                    }
-                }
-
-                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
-                    if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                        val msg = consoleMessage.message() ?: ""
-                        if (msg.isNotBlank()) {
-                            lastJsError = msg.take(240)
-                        }
-                    }
-                    return super.onConsoleMessage(consoleMessage)
-                }
-
-                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                    if (view == null) return
-                    if (customView != null) {
-                        callback?.onCustomViewHidden()
-                        return
-                    }
-                    customView = view
-                    customViewCallback = callback
-                    // 视频全屏时自动切换为横屏，退出后恢复自适应
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    fullscreenContainer.addView(
-                        view,
-                        FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                    )
-                    fullscreenContainer.visibility = View.VISIBLE
-                    webView?.visibility = View.INVISIBLE
-                    applyImmersiveFullscreen()
-                }
-
-                override fun onHideCustomView() {
-                    exitVideoFullscreen()
-                }
-            }
+            showErrorOverlay("内置浏览器引擎初始化失败：${t.javaClass.simpleName}: ${t.message}")
         }
     }
 
@@ -313,8 +235,8 @@ class MainActivity : Activity() {
         }
 
         loadingKernelView = TextView(this).apply {
-            text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})  ·  内核：$webViewKernelInfo"
-            setTextColor(Color.parseColor("#71717A"))
+            text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})  ·  $ENGINE_LABEL"
+            setTextColor(Color.parseColor("#94A3B8"))
             textSize = 13f
             gravity = Gravity.CENTER
         }
@@ -438,22 +360,21 @@ class MainActivity : Activity() {
 
     private fun showLoadingOverlay(url: String) {
         loadingStatusView.text = "正在连接 $url  (0%)"
-        loadingKernelView.text = "系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})  ·  内核：$webViewKernelInfo"
         loadingOverlay.visibility = View.VISIBLE
         loadingOverlay.requestFocus()
     }
 
     private fun hideLoadingOverlay() {
         loadingOverlay.visibility = View.GONE
+        geckoView?.requestFocus()
     }
 
     private fun showErrorOverlay(reason: String) {
         val current = getServerUrl()
-        val jsHint = if (lastJsError.isNotBlank()) "\n页面报错：$lastJsError" else ""
         errorDetailView.text =
             "当前地址：$current\n" +
-            "系统内核：Android ${Build.VERSION.RELEASE} · $webViewKernelInfo\n" +
-            "原因：$reason$jsHint\n\n" +
+            "运行环境：Android ${Build.VERSION.RELEASE} · $ENGINE_LABEL\n" +
+            "原因：$reason\n\n" +
             "请确认：\n1. 电脑已启动 LibreTV 且与投影仪在同一局域网 Wi-Fi\n" +
             "2. 按遥控器「菜单键」或长按「返回键」可随时修改服务器地址"
         errorOverlay.visibility = View.VISIBLE
@@ -464,13 +385,13 @@ class MainActivity : Activity() {
         errorOverlay.visibility = View.GONE
     }
 
-    private fun startLoadTimeout(url: String) {
+    private fun startLoadTimeout() {
         cancelLoadTimeout()
         val task = Runnable {
             if (!pageLoadedOnce && loadingOverlay.visibility == View.VISIBLE) {
-                webView?.stopLoading()
+                geckoSession?.stop()
                 hideLoadingOverlay()
-                showErrorOverlay("连接超时（15 秒未响应），请检查投影仪与电脑是否在同一局域网或电脑防火墙是否放行 8080 端口")
+                showErrorOverlay("连接超时（20 秒未响应），请检查电脑 LibreTV 是否已启动或局域网 IP 是否变动")
             }
         }
         loadTimeoutRunnable = task
@@ -504,7 +425,6 @@ class MainActivity : Activity() {
         ) {
             value = "http://$value"
         }
-        // 纯 IPv4 且未带端口时默认补 :8080
         val ipv4WithoutPort = Regex("^https?://\\d{1,3}(\\.\\d{1,3}){3}$", RegexOption.IGNORE_CASE)
         if (ipv4WithoutPort.matches(value)) {
             value = "$value:8080"
@@ -514,11 +434,10 @@ class MainActivity : Activity() {
 
     private fun loadServerUrl(url: String) {
         pageLoadedOnce = false
-        lastJsError = ""
         hideErrorOverlay()
         showLoadingOverlay(url)
-        startLoadTimeout(url)
-        webView?.loadUrl(url)
+        startLoadTimeout()
+        geckoSession?.loadUri(url)
     }
 
     private fun showTvMenuDialog() {
@@ -526,9 +445,7 @@ class MainActivity : Activity() {
         val items = arrayOf(
             "修改服务器地址（当前：$current）",
             "刷新当前页面",
-            "返回首页",
-            "清理缓存并刷新",
-            "查看设备内核信息（$webViewKernelInfo）"
+            "返回首页"
         )
         AlertDialog.Builder(this)
             .setTitle("LibreTV 菜单")
@@ -537,24 +454,11 @@ class MainActivity : Activity() {
                     0 -> showServerUrlDialog(firstLaunch = false)
                     1 -> {
                         hideErrorOverlay()
-                        webView?.reload()
+                        geckoSession?.reload()
                     }
                     2 -> {
                         val url = getServerUrl()
                         if (url.isNotBlank()) loadServerUrl(url)
-                    }
-                    3 -> {
-                        webView?.clearCache(true)
-                        hideErrorOverlay()
-                        webView?.reload()
-                        Toast.makeText(this, "已清理缓存", Toast.LENGTH_SHORT).show()
-                    }
-                    4 -> {
-                        Toast.makeText(
-                            this,
-                            "Android ${Build.VERSION.RELEASE} / $webViewKernelInfo",
-                            Toast.LENGTH_LONG
-                        ).show()
                     }
                 }
             }
@@ -594,18 +498,6 @@ class MainActivity : Activity() {
         builder.show()
     }
 
-    private fun exitVideoFullscreen() {
-        val view = customView ?: return
-        fullscreenContainer.removeView(view)
-        fullscreenContainer.visibility = View.GONE
-        webView?.visibility = View.VISIBLE
-        customView = null
-        customViewCallback?.onCustomViewHidden()
-        customViewCallback = null
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        applyImmersiveFullscreen()
-    }
-
     override fun onKeyLongPress(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             showTvMenuDialog()
@@ -625,16 +517,16 @@ class MainActivity : Activity() {
             }
             KeyEvent.KEYCODE_BACK -> {
                 event?.startTracking()
-                if (customView != null) {
-                    exitVideoFullscreen()
+                if (isVideoFullscreen) {
+                    geckoSession?.exitFullScreen()
                     return true
                 }
                 if (::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE) {
                     hideErrorOverlay()
                     return true
                 }
-                if (webView?.canGoBack() == true) {
-                    webView?.goBack()
+                if (canGoBackState) {
+                    geckoSession?.goBack()
                     return true
                 }
                 val now = System.currentTimeMillis()
@@ -677,21 +569,11 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onPause() {
-        super.onPause()
-        webView?.onPause()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        webView?.onResume()
-    }
-
     override fun onDestroy() {
         cancelLoadTimeout()
-        if (::rootContainer.isInitialized) rootContainer.removeAllViews()
-        webView?.destroy()
-        webView = null
+        geckoSession?.close()
+        geckoSession = null
+        geckoView = null
         super.onDestroy()
     }
 }
