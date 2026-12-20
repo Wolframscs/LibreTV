@@ -13,9 +13,12 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.OptIn
@@ -63,20 +66,35 @@ class PlayerActivity : AppCompatActivity() {
     private var currentResizeMode = 0
     private var lastBackPressedMs = 0L
     private var outroSkippedForEpisode = false
+    private var isUserSeeking = false
 
     private lateinit var playerView: PlayerView
+    private lateinit var topBar: LinearLayout
     private lateinit var osdPanel: LinearLayout
     private lateinit var osdTitle: TextView
     private lateinit var osdMeta: TextView
     private lateinit var osdTime: TextView
-    private lateinit var osdProgress: ProgressBar
+    private lateinit var osdSeekBar: SeekBar
+    private lateinit var controlBar: LinearLayout
+    private lateinit var btnPlayPause: Button
+    private lateinit var btnPrevEp: Button
+    private lateinit var btnNextEp: Button
+    private lateinit var btnRewind: Button
+    private lateinit var btnForward: Button
+    private lateinit var btnQuality: Button
+    private lateinit var btnSpeed: Button
+    private lateinit var btnSource: Button
+    private lateinit var btnEpisodes: Button
+    private lateinit var btnResize: Button
+    private lateinit var btnFav: Button
     private lateinit var centerHint: TextView
     private lateinit var loadingSpinner: ProgressBar
 
     private var trackSelector: DefaultTrackSelector? = null
     private var player: ExoPlayer? = null
 
-    private val hideOsdRunnable = Runnable { osdPanel.visibility = View.GONE }
+    private val speedCycle = floatArrayOf(1.0f, 1.25f, 1.5f, 2.0f, 0.75f)
+    private val hideOsdRunnable = Runnable { hideOsd() }
     private val hideHintRunnable = Runnable { centerHint.visibility = View.GONE }
 
     private val tickRunnable = object : Runnable {
@@ -85,7 +103,9 @@ class PlayerActivity : AppCompatActivity() {
             if (p != null) {
                 val pos = p.currentPosition.coerceAtLeast(0L)
                 val dur = p.duration.coerceAtLeast(0L)
-                updateOsdProgress(pos, dur)
+                if (!isUserSeeking) {
+                    updateOsdProgress(pos, dur)
+                }
 
                 // 每 5 秒落盘一次历史记录（只在播放超过 3 秒后）
                 if (pos > 3000L && System.currentTimeMillis() - lastSavedMs > 5000L) {
@@ -141,7 +161,7 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         playerView = PlayerView(this).apply {
-            useController = false // 使用自定义 TV 遥控器 OSD，体验更干净
+            useController = false // 使用自定义 TV + 触控一体化 OSD
             setBackgroundColor(Color.BLACK)
         }
         applyResizeMode(currentResizeMode)
@@ -164,7 +184,12 @@ class PlayerActivity : AppCompatActivity() {
             textSize = 18f
             setTypeface(null, Typeface.BOLD)
             background = TvUi.roundedBg(this@PlayerActivity, Color.parseColor("#CC09090B"), radiusDp = 10)
-            setPadding(TvUi.dp(this@PlayerActivity, 20), TvUi.dp(this@PlayerActivity, 10), TvUi.dp(this@PlayerActivity, 20), TvUi.dp(this@PlayerActivity, 10))
+            setPadding(
+                TvUi.dp(this@PlayerActivity, 20),
+                TvUi.dp(this@PlayerActivity, 10),
+                TvUi.dp(this@PlayerActivity, 20),
+                TvUi.dp(this@PlayerActivity, 10)
+            )
             visibility = View.GONE
         }
         root.addView(centerHint, FrameLayout.LayoutParams(
@@ -173,52 +198,196 @@ class PlayerActivity : AppCompatActivity() {
             Gravity.CENTER
         ))
 
-        // 底部 TV OSD 信息条
-        val pad = TvUi.dp(this, 24)
+        // 顶部快捷条（方便手机/电脑鼠标点击返回或打开菜单；不抢占遥控器焦点）
+        val pad = TvUi.dp(this, 22)
+        topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#9909090B"))
+            setPadding(pad, TvUi.dp(this@PlayerActivity, 10), pad, TvUi.dp(this@PlayerActivity, 10))
+            visibility = View.GONE
+        }
+        val backBtn = makeOsdButton("← 返回", focusable = false) { finish() }
+        val spacer = View(this)
+        val menuBtn = makeOsdButton("⚙ 菜单", focusable = false) { showPlayerMenu() }
+        topBar.addView(backBtn)
+        topBar.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
+        topBar.addView(menuBtn)
+        root.addView(topBar, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP
+        ))
+
+        // 底部 TV + 触控一体化 OSD 面板
         osdPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#CC09090B"))
-            setPadding(pad, TvUi.dp(this@PlayerActivity, 14), pad, TvUi.dp(this@PlayerActivity, 16))
+            setBackgroundColor(Color.parseColor("#D909090B"))
+            setPadding(pad, TvUi.dp(this@PlayerActivity, 12), pad, TvUi.dp(this@PlayerActivity, 14))
             visibility = View.GONE
         }
 
+        // 标题 + 状态信息
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         osdTitle = TextView(this).apply {
             setTextColor(Color.WHITE)
-            textSize = 18f
+            textSize = 17f
             setTypeface(null, Typeface.BOLD)
+            maxLines = 1
         }
-
         osdMeta = TextView(this).apply {
             setTextColor(TvUi.TEXT_ACCENT)
-            textSize = 13f
-            setPadding(0, TvUi.dp(this@PlayerActivity, 4), 0, TvUi.dp(this@PlayerActivity, 8))
+            textSize = 12f
+            gravity = Gravity.END
+            setPadding(TvUi.dp(this@PlayerActivity, 12), 0, 0, 0)
         }
+        headerRow.addView(osdTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        headerRow.addView(osdMeta, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        osdProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+        // 可拖动进度条 + 时间显示
+        val progressRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, TvUi.dp(this@PlayerActivity, 6), 0, TvUi.dp(this@PlayerActivity, 6))
+        }
+        osdSeekBar = SeekBar(this).apply {
             max = 1000
             progress = 0
-        }
+            isFocusable = false // 遥控器用方向键快进/导航按钮，避免焦点卡在进度条上；触控/鼠标可直接拖动
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        val dur = player?.duration?.coerceAtLeast(0L) ?: 0L
+                        if (dur > 0L) {
+                            val previewPos = (dur * progress) / 1000L
+                            osdTime.text = "${TvUi.formatDuration(previewPos)} / ${TvUi.formatDuration(dur)}"
+                        }
+                        resetOsdAutoHide()
+                    }
+                }
 
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                    isUserSeeking = true
+                    handler.removeCallbacks(hideOsdRunnable)
+                }
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    isUserSeeking = false
+                    val exo = player
+                    val dur = exo?.duration?.coerceAtLeast(0L) ?: 0L
+                    if (exo != null && dur > 0L && seekBar != null) {
+                        val target = (dur * seekBar.progress) / 1000L
+                        exo.seekTo(target)
+                        showCenterHint("跳转至 ${TvUi.formatDuration(target)}")
+                    }
+                    resetOsdAutoHide()
+                }
+            })
+        }
         osdTime = TextView(this).apply {
             setTextColor(TvUi.TEXT_SECONDARY)
             textSize = 12f
-            setPadding(0, TvUi.dp(this@PlayerActivity, 6), 0, 0)
+            setPadding(TvUi.dp(this@PlayerActivity, 10), 0, 0, 0)
+        }
+        progressRow.addView(osdSeekBar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        progressRow.addView(osdTime, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // 左下角快捷控制栏（无需进菜单，直接调节下一集、快进/快退、清晰度、倍速、换源、选集、比例、收藏）
+        val btnGap = TvUi.dp(this, 8)
+        controlBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setPadding(0, TvUi.dp(this@PlayerActivity, 4), 0, TvUi.dp(this@PlayerActivity, 2))
+        }
+
+        btnPlayPause = makeOsdButton("⏸ 暂停", primary = true) {
+            togglePlayPause()
+            resetOsdAutoHide()
+        }
+        btnPrevEp = makeOsdButton("⏮ 上一集") {
+            playPrevEpisode()
+        }
+        btnNextEp = makeOsdButton("⏭ 下一集") {
+            playNextEpisode()
+        }
+        btnRewind = makeOsdButton("⏪ -15s") {
+            seekBy(-15_000L, keepControlFocus = true)
+        }
+        btnForward = makeOsdButton("⏩ +15s") {
+            seekBy(15_000L, keepControlFocus = true)
+        }
+        btnQuality = makeOsdButton("🎞 $currentQualityText") {
+            resetOsdAutoHide()
+            showQualityDialog()
+        }
+        btnSpeed = makeOsdButton("⚡ ${currentSpeed}x") {
+            cycleSpeed()
+            resetOsdAutoHide()
+        }.apply {
+            setOnLongClickListener {
+                showSpeedDialog()
+                true
+            }
+        }
+        btnSource = makeOsdButton("🔄 换源") {
+            resetOsdAutoHide()
+            showSwitchSourceDialog()
+        }
+        btnEpisodes = makeOsdButton("📋 选集") {
+            resetOsdAutoHide()
+            showEpisodeDialog()
+        }
+        btnResize = makeOsdButton("🖥 原比例") {
+            cycleResizeMode()
+            resetOsdAutoHide()
+        }
+        btnFav = makeOsdButton("⭐ 收藏") {
+            toggleFavorite()
+            resetOsdAutoHide()
+        }
+
+        val controls = listOf(
+            btnPlayPause,
+            btnPrevEp,
+            btnNextEp,
+            btnRewind,
+            btnForward,
+            btnQuality,
+            btnSpeed,
+            btnSource,
+            btnEpisodes,
+            btnResize,
+            btnFav
+        )
+        controls.forEach { btn ->
+            controlBar.addView(btn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = btnGap })
+        }
+
+        val controlScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFocusable = false
+            addView(controlBar)
         }
 
         val tip = TextView(this).apply {
-            text = "遥控器：OK 暂停/播放 · ←/→ 快退/快进 15s · ↑/↓ 或菜单键 切换清晰度/换源/选集/倍速"
+            text = "遥控器：←/→ 快退/快进15s · ↑/↓ 呼出底部快捷栏（直接切下一集/清晰度/倍速/换源） · OK 确认/暂停"
             setTextColor(Color.parseColor("#71717A"))
             textSize = 11f
-            setPadding(0, TvUi.dp(this@PlayerActivity, 4), 0, 0)
+            setPadding(0, TvUi.dp(this@PlayerActivity, 5), 0, 0)
         }
 
-        osdPanel.addView(osdTitle)
-        osdPanel.addView(osdMeta)
-        osdPanel.addView(osdProgress, LinearLayout.LayoutParams(
+        osdPanel.addView(headerRow)
+        osdPanel.addView(progressRow)
+        osdPanel.addView(controlScroll, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            TvUi.dp(this, 6)
+            ViewGroup.LayoutParams.WRAP_CONTENT
         ))
-        osdPanel.addView(osdTime)
         osdPanel.addView(tip)
 
         root.addView(osdPanel, FrameLayout.LayoutParams(
@@ -227,12 +396,43 @@ class PlayerActivity : AppCompatActivity() {
             Gravity.BOTTOM
         ))
 
-        // 触屏设备点击屏幕可显示/隐藏 OSD 或打开菜单
+        // 触屏或鼠标点击画面：显示/隐藏底部快捷控制栏
         playerView.setOnClickListener {
-            if (osdPanel.visibility == View.VISIBLE) showPlayerMenu() else showOsd()
+            if (osdPanel.visibility == View.VISIBLE) hideOsd() else showOsd(focusControls = false)
         }
 
+        refreshControlBarState()
         return root
+    }
+
+    private fun makeOsdButton(
+        label: String,
+        primary: Boolean = false,
+        focusable: Boolean = true,
+        onClick: () -> Unit
+    ): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(TvUi.TEXT_PRIMARY)
+            background = TvUi.tvButtonBg(this@PlayerActivity, primary = primary)
+            setPadding(
+                TvUi.dp(this@PlayerActivity, 12),
+                TvUi.dp(this@PlayerActivity, 6),
+                TvUi.dp(this@PlayerActivity, 12),
+                TvUi.dp(this@PlayerActivity, 6)
+            )
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            isFocusable = focusable
+            if (focusable) {
+                TvUi.attachFocusScale(this, 1.06f)
+            }
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun initPlayer() {
@@ -268,6 +468,11 @@ class PlayerActivity : AppCompatActivity() {
                     }
                     else -> Unit
                 }
+                refreshControlBarState()
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                refreshControlBarState()
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -275,6 +480,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (label.isNotBlank()) {
                     currentQualityText = label
                     refreshOsdHeader()
+                    refreshControlBarState()
                 }
             }
 
@@ -292,8 +498,8 @@ class PlayerActivity : AppCompatActivity() {
                     exo.prepare()
                     exo.playWhenReady = true
                 } else {
-                    showCenterHint("当前源播放失败，按 ↑/↓ 键换源")
-                    Toast.makeText(this@PlayerActivity, "播放失败：${error.errorCodeName}，请按 ↑/↓ 键换源", Toast.LENGTH_LONG).show()
+                    showCenterHint("当前源播放失败，按 ↓ 键点「换源」")
+                    Toast.makeText(this@PlayerActivity, "播放失败：${error.errorCodeName}，请点击底部「换源」", Toast.LENGTH_LONG).show()
                 }
             }
         })
@@ -337,7 +543,113 @@ class PlayerActivity : AppCompatActivity() {
             playWhenReady = true
         }
         refreshOsdHeader()
-        showOsd()
+        refreshControlBarState()
+        showOsd(focusControls = false)
+    }
+
+    private fun playNextEpisode() {
+        if (episodes.size <= 1) {
+            showCenterHint("当前影片只有 1 集")
+            return
+        }
+        if (currentEpisodeIndex + 1 >= episodes.size) {
+            showCenterHint("已经是最后一集了")
+            return
+        }
+        val nextIdx = currentEpisodeIndex + 1
+        showCenterHint("正在切换第 ${nextIdx + 1} 集...")
+        playEpisode(nextIdx, 0L)
+    }
+
+    private fun playPrevEpisode() {
+        if (episodes.size <= 1) {
+            showCenterHint("当前影片只有 1 集")
+            return
+        }
+        if (currentEpisodeIndex <= 0) {
+            showCenterHint("已经是第一集了")
+            return
+        }
+        val prevIdx = currentEpisodeIndex - 1
+        showCenterHint("正在切换第 ${prevIdx + 1} 集...")
+        playEpisode(prevIdx, 0L)
+    }
+
+    private fun togglePlayPause() {
+        val exo = player ?: return
+        if (exo.isPlaying) {
+            exo.pause()
+            showCenterHint("已暂停")
+        } else {
+            exo.play()
+            showCenterHint("继续播放")
+        }
+        refreshControlBarState()
+    }
+
+    private fun seekBy(deltaMs: Long, keepControlFocus: Boolean = false) {
+        val exo = player ?: return
+        val dur = exo.duration.coerceAtLeast(0L)
+        val next = (exo.currentPosition + deltaMs).let { raw ->
+            if (dur > 0L) raw.coerceIn(0L, dur) else raw.coerceAtLeast(0L)
+        }
+        exo.seekTo(next)
+        val dirText = if (deltaMs >= 0L) "快进 ${deltaMs / 1000L}s" else "快退 ${-deltaMs / 1000L}s"
+        showCenterHint("$dirText · ${TvUi.formatDuration(next)}")
+        if (keepControlFocus) {
+            resetOsdAutoHide()
+        } else {
+            showOsd(focusControls = false)
+        }
+    }
+
+    private fun cycleSpeed() {
+        val curIdx = speedCycle.indexOfFirst { kotlin.math.abs(it - currentSpeed) < 0.01f }
+        val nextSpeed = speedCycle[(curIdx + 1) % speedCycle.size]
+        applySpeed(nextSpeed)
+    }
+
+    private fun applySpeed(speed: Float) {
+        currentSpeed = speed
+        player?.playbackParameters = PlaybackParameters(currentSpeed)
+        val pref = LocalStore.getPlayerPrefs(this)
+        LocalStore.savePlayerPrefs(this, pref.copy(defaultSpeed = currentSpeed))
+        refreshOsdHeader()
+        refreshControlBarState()
+        showCenterHint("倍速：${currentSpeed}x")
+    }
+
+    private fun cycleResizeMode() {
+        val next = (currentResizeMode + 1) % 3
+        applyResizeMode(next)
+        val pref = LocalStore.getPlayerPrefs(this)
+        LocalStore.savePlayerPrefs(this, pref.copy(resizeMode = next))
+        refreshControlBarState()
+        val label = when (next) {
+            1 -> "铺满全屏（裁切）"
+            2 -> "拉伸填满"
+            else -> "自适应原比例"
+        }
+        showCenterHint("画面比例：$label")
+    }
+
+    private fun toggleFavorite() {
+        val added = LocalStore.toggleFavorite(
+            this,
+            FavoriteItem(
+                sourceKey = sourceKey,
+                sourceName = sourceName,
+                sourceUrl = sourceUrl,
+                vodId = vodId,
+                title = videoTitle,
+                pic = videoCover,
+                remarks = videoRemarks,
+                year = videoYear,
+                addedAt = System.currentTimeMillis()
+            )
+        )
+        refreshControlBarState()
+        showCenterHint(if (added) "已加入收藏" else "已取消收藏")
     }
 
     private fun onEpisodeFinished() {
@@ -357,21 +669,76 @@ class PlayerActivity : AppCompatActivity() {
         osdTitle.text = "$videoTitle$epText"
         val speedText = if (currentSpeed == 1.0f) "1.0x" else "${currentSpeed}x"
         val proxyText = if (usedProxyForCurrent) " · 代理通道" else ""
-        osdMeta.text = "源：$sourceName$proxyText  ·  画质：$currentQualityText  ·  倍速：$speedText"
+        osdMeta.text = "源：$sourceName$proxyText · $currentQualityText · $speedText"
+    }
+
+    private fun refreshControlBarState() {
+        if (!::btnPlayPause.isInitialized) return
+        val playing = player?.isPlaying == true
+        btnPlayPause.text = if (playing) "⏸ 暂停" else "▶ 播放"
+
+        val multiEp = episodes.size > 1
+        btnPrevEp.visibility = if (multiEp) View.VISIBLE else View.GONE
+        btnNextEp.visibility = if (multiEp) View.VISIBLE else View.GONE
+        btnEpisodes.visibility = if (multiEp) View.VISIBLE else View.GONE
+
+        btnPrevEp.alpha = if (currentEpisodeIndex > 0) 1.0f else 0.45f
+        btnNextEp.alpha = if (currentEpisodeIndex + 1 < episodes.size) 1.0f else 0.45f
+
+        btnQuality.text = "🎞 $currentQualityText"
+        btnSpeed.text = "⚡ ${currentSpeed}x"
+        btnResize.text = when (currentResizeMode) {
+            1 -> "🖥 铺满"
+            2 -> "🖥 拉伸"
+            else -> "🖥 原比例"
+        }
+
+        val isFav = LocalStore.isFavorite(this, sourceKey, vodId)
+        btnFav.text = if (isFav) "★ 已收藏" else "⭐ 收藏"
+        btnFav.background = TvUi.tvButtonBg(this, active = isFav)
     }
 
     private fun updateOsdProgress(pos: Long, dur: Long) {
         osdTime.text = "${TvUi.formatDuration(pos)} / ${TvUi.formatDuration(dur)}"
         if (dur > 0L) {
-            osdProgress.progress = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
+            osdSeekBar.progress = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
         }
     }
 
-    private fun showOsd() {
+    private fun showOsd(focusControls: Boolean = false) {
         refreshOsdHeader()
+        refreshControlBarState()
         osdPanel.visibility = View.VISIBLE
+        topBar.visibility = View.VISIBLE
+        if (focusControls) {
+            controlBar.post {
+                if (osdPanel.visibility == View.VISIBLE) {
+                    val target = if (episodes.size > 1 && currentEpisodeIndex + 1 < episodes.size) {
+                        btnNextEp
+                    } else {
+                        btnQuality
+                    }
+                    target.requestFocus()
+                }
+            }
+        }
+        resetOsdAutoHide()
+    }
+
+    private fun hideOsd() {
         handler.removeCallbacks(hideOsdRunnable)
-        handler.postDelayed(hideOsdRunnable, 4500L)
+        osdPanel.visibility = View.GONE
+        topBar.visibility = View.GONE
+        currentFocus?.clearFocus()
+    }
+
+    private fun resetOsdAutoHide() {
+        handler.removeCallbacks(hideOsdRunnable)
+        handler.postDelayed(hideOsdRunnable, 6000L)
+    }
+
+    private fun isControlBarFocused(): Boolean {
+        return currentFocus?.parent === controlBar
     }
 
     private fun showCenterHint(text: String) {
@@ -411,7 +778,7 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== 播放内原生 TV 菜单 ====================
+    // ==================== 播放内完整菜单（按菜单键兜底） ====================
 
     private fun showPlayerMenu() {
         val isFav = LocalStore.isFavorite(this, sourceKey, vodId)
@@ -423,6 +790,7 @@ class PlayerActivity : AppCompatActivity() {
         val epText = if (episodes.size > 1) "第 ${currentEpisodeIndex + 1}/${episodes.size} 集" else "单集"
 
         val items = arrayOf(
+            "⏭ 下一集（$epText）",
             "🎞 切换清晰度（当前：$currentQualityText）",
             "🔄 切换播放源（当前：$sourceName）",
             "📋 选集（$epText）",
@@ -435,28 +803,13 @@ class PlayerActivity : AppCompatActivity() {
             .setTitle("播放控制")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showQualityDialog()
-                    1 -> showSwitchSourceDialog()
-                    2 -> showEpisodeDialog()
-                    3 -> showSpeedDialog()
-                    4 -> showResizeDialog()
-                    5 -> {
-                        val added = LocalStore.toggleFavorite(
-                            this,
-                            FavoriteItem(
-                                sourceKey = sourceKey,
-                                sourceName = sourceName,
-                                sourceUrl = sourceUrl,
-                                vodId = vodId,
-                                title = videoTitle,
-                                pic = videoCover,
-                                remarks = videoRemarks,
-                                year = videoYear,
-                                addedAt = System.currentTimeMillis()
-                            )
-                        )
-                        showCenterHint(if (added) "已加入收藏" else "已取消收藏")
-                    }
+                    0 -> playNextEpisode()
+                    1 -> showQualityDialog()
+                    2 -> showSwitchSourceDialog()
+                    3 -> showEpisodeDialog()
+                    4 -> showSpeedDialog()
+                    5 -> showResizeDialog()
+                    6 -> toggleFavorite()
                 }
             }
             .setNegativeButton("关闭", null)
@@ -529,6 +882,7 @@ class PlayerActivity : AppCompatActivity() {
                         .build()
                     currentQualityText = TvUi.formatQualityHeight(picked.height).ifBlank { picked.label }
                     refreshOsdHeader()
+                    refreshControlBarState()
                     showCenterHint("已切换清晰度：${picked.label}")
                 }
             }
@@ -626,14 +980,7 @@ class PlayerActivity : AppCompatActivity() {
         val values = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
         AlertDialog.Builder(this)
             .setTitle("倍速播放")
-            .setItems(labels) { _, i ->
-                currentSpeed = values[i]
-                player?.playbackParameters = PlaybackParameters(currentSpeed)
-                val pref = LocalStore.getPlayerPrefs(this)
-                LocalStore.savePlayerPrefs(this, pref.copy(defaultSpeed = currentSpeed))
-                refreshOsdHeader()
-                showCenterHint("倍速：${currentSpeed}x")
-            }
+            .setItems(labels) { _, i -> applySpeed(values[i]) }
             .setNegativeButton("取消", null)
             .show()
     }
@@ -646,6 +993,7 @@ class PlayerActivity : AppCompatActivity() {
                 applyResizeMode(i)
                 val pref = LocalStore.getPlayerPrefs(this)
                 LocalStore.savePlayerPrefs(this, pref.copy(resizeMode = i))
+                refreshControlBarState()
                 showCenterHint("画面比例：${labels[i]}")
             }
             .setNegativeButton("取消", null)
@@ -655,54 +1003,73 @@ class PlayerActivity : AppCompatActivity() {
     // ==================== 遥控器按键处理 ====================
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        val exo = player
+        val osdVisible = osdPanel.visibility == View.VISIBLE
+        val barFocused = osdVisible && isControlBarFocused()
+
+        // 焦点位于底部快捷栏时，←/→ 切换按钮、OK 点击按钮、↑/返回 收起快捷栏
+        if (barFocused) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER -> {
+                    resetOsdAutoHide()
+                    return super.onKeyDown(keyCode, event)
+                }
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_BACK -> {
+                    hideOsd()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    resetOsdAutoHide()
+                    return true
+                }
+            }
+        }
+
         when (keyCode) {
             KeyEvent.KEYCODE_DPAD_CENTER,
             KeyEvent.KEYCODE_ENTER,
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                if (exo != null) {
-                    if (exo.isPlaying) {
-                        exo.pause()
-                        showCenterHint("已暂停")
-                    } else {
-                        exo.play()
-                        showCenterHint("继续播放")
-                    }
-                    showOsd()
-                }
+                togglePlayPause()
+                showOsd(focusControls = false)
                 return true
             }
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                if (exo != null) {
-                    val next = (exo.currentPosition - 15_000L).coerceAtLeast(0L)
-                    exo.seekTo(next)
-                    showCenterHint("快退 15s · ${TvUi.formatDuration(next)}")
-                    showOsd()
-                }
+                seekBy(-15_000L)
                 return true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                if (exo != null) {
-                    val dur = exo.duration.coerceAtLeast(0L)
-                    val next = (exo.currentPosition + 15_000L).let { if (dur > 0L) it.coerceAtMost(dur) else it }
-                    exo.seekTo(next)
-                    showCenterHint("快进 15s · ${TvUi.formatDuration(next)}")
-                    showOsd()
-                }
+                seekBy(15_000L)
                 return true
             }
-            KeyEvent.KEYCODE_DPAD_UP,
             KeyEvent.KEYCODE_DPAD_DOWN,
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                // 直接呼出底部快捷栏并聚焦，无需弹出菜单框
+                showOsd(focusControls = true)
+                return true
+            }
+            KeyEvent.KEYCODE_MEDIA_NEXT,
+            KeyEvent.KEYCODE_PAGE_DOWN -> {
+                playNextEpisode()
+                return true
+            }
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+            KeyEvent.KEYCODE_PAGE_UP -> {
+                playPrevEpisode()
+                return true
+            }
             KeyEvent.KEYCODE_MENU,
             KeyEvent.KEYCODE_SETTINGS -> {
                 showPlayerMenu()
                 return true
             }
             KeyEvent.KEYCODE_BACK -> {
-                if (osdPanel.visibility == View.VISIBLE) {
-                    osdPanel.visibility = View.GONE
+                if (osdVisible) {
+                    hideOsd()
                     return true
                 }
                 val now = System.currentTimeMillis()
