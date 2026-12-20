@@ -16,16 +16,24 @@ android {
 
     defaultConfig {
         applicationId = "com.libretv.tv"
-        minSdk = 24
-        targetSdk = 34
-        versionCode = 11
-        versionName = "3.1.0"
+        minSdk = 21
+        targetSdk = 33
+        versionCode = 12
+        versionName = "3.1.1"
 
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"$escapedServerUrl\"")
     }
 
     buildFeatures {
         buildConfig = true
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            // 同时开启 V1 + V2 签名，兼容老版本安卓电视自带安装器
+            enableV1Signing = true
+            enableV2Signing = true
+        }
     }
 
     buildTypes {
