@@ -40,7 +40,6 @@ for (const [network, prefix, type] of [
   ['172.16.0.0', 12, 'ipv4'],      // 私有
   ['192.0.0.0', 24, 'ipv4'],       // IETF 协议分配
   ['192.168.0.0', 16, 'ipv4'],     // 私有
-  ['198.18.0.0', 15, 'ipv4'],      // 基准测试
   ['224.0.0.0', 4, 'ipv4'],        // 组播
   ['240.0.0.0', 4, 'ipv4'],        // 保留（含 255.255.255.255）
   ['::', 128, 'ipv6'],             // 未指定
@@ -52,7 +51,12 @@ for (const [network, prefix, type] of [
   BLOCKED_NETWORKS.addSubnet(network, prefix, type);
 }
 
+/** 基准测试网段（198.18.0.0/15），同时也是 Clash/Mihomo 等 TUN 模式常用的 Fake-IP 网段 */
+const FAKE_IP_NETWORK = new BlockList();
+FAKE_IP_NETWORK.addSubnet('198.18.0.0', 15, 'ipv4');
+
 function isBlockedIP(ip: string): boolean {
+  const allowFakeIp = process.env.ALLOW_FAKE_IP === '1';
   if (ip.includes(':')) {
     // 全写 / 带前导零的 IPv6 先经 URL 归一化，再尝试还原 IPv4-mapped 形式
     let normalized = ip;
@@ -60,9 +64,13 @@ function isBlockedIP(ip: string): boolean {
       normalized = stripBrackets(new URL(`http://[${ip}]/`).hostname);
     } catch { /* 非法 IPv6 仍交给 BlockList 判断 */ }
     const mapped = toIPv4(normalized);
-    if (mapped) return BLOCKED_NETWORKS.check(mapped, 'ipv4');
+    if (mapped) {
+      if (!allowFakeIp && FAKE_IP_NETWORK.check(mapped, 'ipv4')) return true;
+      return BLOCKED_NETWORKS.check(mapped, 'ipv4');
+    }
     return BLOCKED_NETWORKS.check(normalized, 'ipv6');
   }
+  if (!allowFakeIp && FAKE_IP_NETWORK.check(ip, 'ipv4')) return true;
   return BLOCKED_NETWORKS.check(ip, 'ipv4');
 }
 
