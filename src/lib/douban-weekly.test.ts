@@ -14,10 +14,14 @@ describe('isHotListId', () => {
     expect(isHotListId('douban_movie_weekly')).toBe(true);
     expect(isHotListId('baidu_teleplay')).toBe(true);
     expect(isHotListId('tencent_tv')).toBe(true);
+    expect(isHotListId('tencent_anime')).toBe(true);
     expect(isHotListId('iqiyi_tv')).toBe(true);
+    expect(isHotListId('iqiyi_anime')).toBe(true);
     expect(isHotListId('youku_tv')).toBe(true);
+    expect(isHotListId('youku_anime')).toBe(true);
     expect(isHotListId('mango_tv')).toBe(true);
     expect(isHotListId('mango_variety')).toBe(true);
+    expect(isHotListId('mango_anime')).toBe(true);
     expect(isHotListId('maoyan')).toBe(false);
     expect(isHotListId('')).toBe(false);
   });

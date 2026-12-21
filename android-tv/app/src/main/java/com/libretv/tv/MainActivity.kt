@@ -55,6 +55,10 @@ class MainActivity : AppCompatActivity() {
         HotListOption("iqiyi_tv", "爱奇艺热播剧"),
         HotListOption("youku_tv", "优酷热播剧"),
         HotListOption("mango_tv", "芒果TV热播剧"),
+        HotListOption("tencent_anime", "腾讯国漫"),
+        HotListOption("youku_anime", "优酷动漫"),
+        HotListOption("iqiyi_anime", "爱奇艺动漫"),
+        HotListOption("mango_anime", "芒果动漫"),
         HotListOption("mango_variety", "芒果热门综艺"),
         HotListOption("tencent_movie", "腾讯热播电影"),
         HotListOption("iqiyi_movie", "爱奇艺电影"),
@@ -65,12 +69,21 @@ class MainActivity : AppCompatActivity() {
         HotListOption("baidu_teleplay", "百度热播剧")
     )
 
+    private val animeListOptions = listOf(
+        HotListOption("tencent_anime", "腾讯国漫"),
+        HotListOption("youku_anime", "优酷动漫"),
+        HotListOption("iqiyi_anime", "爱奇艺动漫"),
+        HotListOption("mango_anime", "芒果动漫"),
+        HotListOption("douban_anime", "豆瓣日漫")
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var loadJob: Job? = null
     private var sources: List<SourceConfig> = emptyList()
 
     private var currentTab: Tab = Tab.HOT
     private var currentHotListId: String = "tencent_tv"
+    private var currentAnimeListId: String = "tencent_anime"
     private var lastSearchKeyword: String = ""
     private var doubanPageStart: Int = 0
     private val currentCards = mutableListOf<PosterCard>()
@@ -78,7 +91,9 @@ class MainActivity : AppCompatActivity() {
 
     private val tabButtons = mutableMapOf<Tab, Button>()
     private val hotListButtons = mutableMapOf<String, Button>()
+    private val animeListButtons = mutableMapOf<String, Button>()
     private lateinit var hotListScroll: HorizontalScrollView
+    private lateinit var animeListScroll: HorizontalScrollView
     private lateinit var statusBanner: TextView
     private lateinit var actionBarRow: LinearLayout
     private lateinit var recyclerView: RecyclerView
@@ -217,6 +232,55 @@ class MainActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.WRAP_CONTENT
         ))
 
+        // 动漫专区子分类栏（腾讯国漫 / 优酷动漫 / 爱奇艺动漫 / 芒果动漫 / 豆瓣日漫，仅在「动漫」Tab 显示）
+        val animeSubRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, TvUi.dp(this@MainActivity, 8), 0, TvUi.dp(this@MainActivity, 2))
+        }
+        animeListOptions.forEach { opt ->
+            val btn = Button(this).apply {
+                text = opt.label
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(TvUi.TEXT_PRIMARY)
+                background = TvUi.tvButtonBg(this@MainActivity, active = opt.id == currentAnimeListId)
+                setPadding(
+                    TvUi.dp(this@MainActivity, 12),
+                    TvUi.dp(this@MainActivity, 5),
+                    TvUi.dp(this@MainActivity, 12),
+                    TvUi.dp(this@MainActivity, 5)
+                )
+                minHeight = 0
+                minimumHeight = 0
+                minWidth = 0
+                minimumWidth = 0
+                isFocusable = true
+                TvUi.attachFocusScale(this, 1.05f)
+                setOnClickListener {
+                    currentAnimeListId = opt.id
+                    refreshAnimeListStyles()
+                    if (opt.id == "douban_anime") loadDoubanTab(Tab.ANIME, append = false)
+                    else loadHotListTab(opt.id)
+                }
+            }
+            animeListButtons[opt.id] = btn
+            animeSubRow.addView(btn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = subGap })
+        }
+        animeListScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFocusable = false
+            visibility = if (currentTab == Tab.ANIME) View.VISIBLE else View.GONE
+            addView(animeSubRow)
+        }
+        root.addView(animeListScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+
         // 次级状态/快捷操作栏（例如搜索关键词、清空历史、加载更多）
         actionBarRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -286,11 +350,20 @@ class MainActivity : AppCompatActivity() {
         if (::hotListScroll.isInitialized) {
             hotListScroll.visibility = if (currentTab == Tab.HOT) View.VISIBLE else View.GONE
         }
+        if (::animeListScroll.isInitialized) {
+            animeListScroll.visibility = if (currentTab == Tab.ANIME) View.VISIBLE else View.GONE
+        }
     }
 
     private fun refreshHotListStyles() {
         hotListButtons.forEach { (id, btn) ->
             btn.background = TvUi.tvButtonBg(this, active = id == currentHotListId)
+        }
+    }
+
+    private fun refreshAnimeListStyles() {
+        animeListButtons.forEach { (id, btn) ->
+            btn.background = TvUi.tvButtonBg(this, active = id == currentAnimeListId)
         }
     }
 
@@ -372,7 +445,14 @@ class MainActivity : AppCompatActivity() {
                 refreshHotListStyles()
                 loadHotListTab(currentHotListId)
             }
-            Tab.MOVIE, Tab.TV, Tab.ANIME, Tab.VARIETY -> {
+            Tab.ANIME -> {
+                currentTab = Tab.ANIME
+                refreshTabStyles()
+                refreshAnimeListStyles()
+                if (currentAnimeListId == "douban_anime") loadDoubanTab(Tab.ANIME, append = false)
+                else loadHotListTab(currentAnimeListId)
+            }
+            Tab.MOVIE, Tab.TV, Tab.VARIETY -> {
                 currentTab = tab
                 refreshTabStyles()
                 loadDoubanTab(tab, append = false)

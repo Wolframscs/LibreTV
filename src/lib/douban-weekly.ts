@@ -29,11 +29,15 @@ export const HOT_LIST_IDS = [
   'baidu_teleplay',
   'tencent_tv',
   'tencent_movie',
+  'tencent_anime',
   'iqiyi_tv',
   'iqiyi_movie',
+  'iqiyi_anime',
   'youku_tv',
+  'youku_anime',
   'mango_tv',
   'mango_variety',
+  'mango_anime',
 ] as const;
 
 export type HotListId = (typeof HOT_LIST_IDS)[number];
@@ -518,20 +522,32 @@ export async function fetchHotList(id: HotListId): Promise<DoubanItem[]> {
       case 'tencent_movie':
         items = await fetchTencentHot('100173', false);
         break;
+      case 'tencent_anime':
+        items = await fetchTencentHot('100119', true);
+        break;
       case 'iqiyi_tv':
         items = await fetchIqiyiHot(2, true);
         break;
       case 'iqiyi_movie':
         items = await fetchIqiyiHot(1, false);
         break;
+      case 'iqiyi_anime':
+        items = await fetchIqiyiHot(4, true);
+        break;
       case 'youku_tv':
         items = await fetchYoukuHot('电视剧', true);
+        break;
+      case 'youku_anime':
+        items = await fetchYoukuHot('动漫', true);
         break;
       case 'mango_tv':
         items = await fetchMangoHot(2, true);
         break;
       case 'mango_variety':
         items = await fetchMangoHot(1, true);
+        break;
+      case 'mango_anime':
+        items = await fetchMangoHot(50, true);
         break;
       default:
         throw new Error(`未知榜单: ${id}`);
