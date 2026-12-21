@@ -18,8 +18,8 @@ android {
         applicationId = "com.libretv.tv"
         minSdk = 21
         targetSdk = 33
-        versionCode = 12
-        versionName = "3.1.1"
+        versionCode = 13
+        versionName = "3.2.0"
 
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"$escapedServerUrl\"")
     }

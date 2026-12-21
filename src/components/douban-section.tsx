@@ -223,11 +223,18 @@ function BangumiView({ onPick }: { onPick: (title: string) => void }) {
 }
 
 const HOT_LISTS = [
-  { id: 'douban_movie_weekly', label: '电影周榜' },
-  { id: 'douban_tv_chinese', label: '国产剧周榜' },
-  { id: 'douban_tv_global', label: '海外剧周榜' },
-  { id: 'douban_show_chinese', label: '国内综艺' },
-  { id: 'douban_show_global', label: '海外综艺' },
+  { id: 'tencent_tv', label: '腾讯热播剧' },
+  { id: 'iqiyi_tv', label: '爱奇艺热播剧' },
+  { id: 'youku_tv', label: '优酷热播剧' },
+  { id: 'mango_tv', label: '芒果TV热播剧' },
+  { id: 'mango_variety', label: '芒果热门综艺' },
+  { id: 'tencent_movie', label: '腾讯热播电影' },
+  { id: 'iqiyi_movie', label: '爱奇艺电影' },
+  { id: 'douban_tv_chinese', label: '豆瓣国产剧榜' },
+  { id: 'douban_movie_weekly', label: '豆瓣电影周榜' },
+  { id: 'douban_tv_global', label: '豆瓣海外剧榜' },
+  { id: 'douban_show_chinese', label: '豆瓣国内综艺' },
+  { id: 'douban_show_global', label: '豆瓣海外综艺' },
   { id: 'baidu_teleplay', label: '百度热播剧' },
 ];
 

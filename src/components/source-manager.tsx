@@ -773,7 +773,7 @@ function HomePanel() {
           options={[
             { value: 'douban', label: '豆瓣', hint: '热门电影与剧集' },
             { value: 'bangumi', label: 'Bangumi', hint: '每日新番放送（免 key）' },
-            { value: 'hot-list', label: '影视榜单', hint: '豆瓣周榜 / 百度热播' },
+            { value: 'hot-list', label: '影视榜单', hint: '腾爱优芒 / 豆瓣 / 百度热播' },
           ]}
         />
         <DoubanCategoryEditor />

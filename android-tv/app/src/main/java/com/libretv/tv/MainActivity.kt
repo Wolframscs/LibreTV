@@ -37,6 +37,7 @@ import java.util.Locale
 class MainActivity : AppCompatActivity() {
 
     private enum class Tab(val label: String) {
+        HOT("🔥 热榜"),
         MOVIE("🎬 电影"),
         TV("📺 剧集"),
         ANIME("✨ 动漫"),
@@ -47,17 +48,37 @@ class MainActivity : AppCompatActivity() {
         SETTINGS("⚙ 设置")
     }
 
+    private data class HotListOption(val id: String, val label: String)
+
+    private val hotListOptions = listOf(
+        HotListOption("tencent_tv", "腾讯热播剧"),
+        HotListOption("iqiyi_tv", "爱奇艺热播剧"),
+        HotListOption("youku_tv", "优酷热播剧"),
+        HotListOption("mango_tv", "芒果TV热播剧"),
+        HotListOption("mango_variety", "芒果热门综艺"),
+        HotListOption("tencent_movie", "腾讯热播电影"),
+        HotListOption("iqiyi_movie", "爱奇艺电影"),
+        HotListOption("douban_tv_chinese", "豆瓣国产剧榜"),
+        HotListOption("douban_movie_weekly", "豆瓣电影周榜"),
+        HotListOption("douban_tv_global", "豆瓣海外剧榜"),
+        HotListOption("douban_show_chinese", "豆瓣国内综艺"),
+        HotListOption("baidu_teleplay", "百度热播剧")
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var loadJob: Job? = null
     private var sources: List<SourceConfig> = emptyList()
 
-    private var currentTab: Tab = Tab.MOVIE
+    private var currentTab: Tab = Tab.HOT
+    private var currentHotListId: String = "tencent_tv"
     private var lastSearchKeyword: String = ""
     private var doubanPageStart: Int = 0
     private val currentCards = mutableListOf<PosterCard>()
     private var lastBackPressedMs = 0L
 
     private val tabButtons = mutableMapOf<Tab, Button>()
+    private val hotListButtons = mutableMapOf<String, Button>()
+    private lateinit var hotListScroll: HorizontalScrollView
     private lateinit var statusBanner: TextView
     private lateinit var actionBarRow: LinearLayout
     private lateinit var recyclerView: RecyclerView
@@ -147,6 +168,55 @@ class MainActivity : AppCompatActivity() {
         topRow.addView(tabScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(topRow)
 
+        // 平台热榜子分类栏（腾讯/爱奇艺/优酷/芒果TV/豆瓣/百度，仅在「热榜」Tab 显示）
+        val hotSubRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, TvUi.dp(this@MainActivity, 8), 0, TvUi.dp(this@MainActivity, 2))
+        }
+        val subGap = TvUi.dp(this, 8)
+        hotListOptions.forEach { opt ->
+            val btn = Button(this).apply {
+                text = opt.label
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(TvUi.TEXT_PRIMARY)
+                background = TvUi.tvButtonBg(this@MainActivity, active = opt.id == currentHotListId)
+                setPadding(
+                    TvUi.dp(this@MainActivity, 12),
+                    TvUi.dp(this@MainActivity, 5),
+                    TvUi.dp(this@MainActivity, 12),
+                    TvUi.dp(this@MainActivity, 5)
+                )
+                minHeight = 0
+                minimumHeight = 0
+                minWidth = 0
+                minimumWidth = 0
+                isFocusable = true
+                TvUi.attachFocusScale(this, 1.05f)
+                setOnClickListener {
+                    currentHotListId = opt.id
+                    refreshHotListStyles()
+                    loadHotListTab(opt.id)
+                }
+            }
+            hotListButtons[opt.id] = btn
+            hotSubRow.addView(btn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = subGap })
+        }
+        hotListScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFocusable = false
+            visibility = if (currentTab == Tab.HOT) View.VISIBLE else View.GONE
+            addView(hotSubRow)
+        }
+        root.addView(hotListScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+
         // 次级状态/快捷操作栏（例如搜索关键词、清空历史、加载更多）
         actionBarRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -213,6 +283,15 @@ class MainActivity : AppCompatActivity() {
         tabButtons.forEach { (tab, btn) ->
             btn.background = TvUi.tvButtonBg(this, active = tab == currentTab)
         }
+        if (::hotListScroll.isInitialized) {
+            hotListScroll.visibility = if (currentTab == Tab.HOT) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun refreshHotListStyles() {
+        hotListButtons.forEach { (id, btn) ->
+            btn.background = TvUi.tvButtonBg(this, active = id == currentHotListId)
+        }
     }
 
     private fun setActionButtons(vararg buttons: Pair<String, () -> Unit>) {
@@ -252,7 +331,7 @@ class MainActivity : AppCompatActivity() {
                     LocalStore.saveSources(this@MainActivity, remoteSources)
                 }
                 statusBanner.text = "已连接 $server · 共 ${sources.size} 个播放源"
-                loadDoubanTab(Tab.MOVIE, append = false)
+                loadHotListTab(currentHotListId)
             } catch (e: Exception) {
                 statusBanner.text = "连接失败：${e.message}"
                 emptyView.text = "无法连接到 LibreTV 服务器（$server）\n${e.message}\n\n请确认电脑已启动 LibreTV-Launcher，或点击右上角「设置」修改地址"
@@ -287,10 +366,63 @@ class MainActivity : AppCompatActivity() {
                 refreshTabStyles()
                 showFavoritesTab()
             }
+            Tab.HOT -> {
+                currentTab = Tab.HOT
+                refreshTabStyles()
+                refreshHotListStyles()
+                loadHotListTab(currentHotListId)
+            }
             Tab.MOVIE, Tab.TV, Tab.ANIME, Tab.VARIETY -> {
                 currentTab = tab
                 refreshTabStyles()
                 loadDoubanTab(tab, append = false)
+            }
+        }
+    }
+
+    private fun loadHotListTab(listId: String) {
+        loadJob?.cancel()
+        currentCards.clear()
+        adapter.notifyDataSetChanged()
+
+        val label = hotListOptions.firstOrNull { it.id == listId }?.label ?: "影视热榜"
+        progressBar.visibility = View.VISIBLE
+        emptyView.visibility = View.GONE
+        statusBanner.text = "🔥 $label · 加载中..."
+        setActionButtons("刷新榜单" to { loadHotListTab(listId) })
+
+        loadJob = scope.launch {
+            try {
+                val server = LocalStore.getServerUrl(this@MainActivity)
+                val items = LibreTvApi.fetchHotList(server, listId)
+                val cards = items.mapIndexed { idx, item ->
+                    val badge = when {
+                        item.rating.isBlank() -> ""
+                        item.rating.toDoubleOrNull() != null -> "★ ${item.rating}"
+                        else -> item.rating
+                    }
+                    PosterCard(
+                        title = item.title,
+                        cover = LibreTvApi.proxyUrl(server, item.cover),
+                        badgeTopRight = badge,
+                        subtitle = "TOP ${idx + 1} · $label",
+                        doubanItem = item
+                    )
+                }
+                currentCards.addAll(cards)
+                adapter.notifyDataSetChanged()
+
+                statusBanner.text = "🔥 $label · 共 ${currentCards.size} 部（点击自动聚合 ${sources.size} 个源播放）"
+                if (currentCards.isEmpty()) {
+                    emptyView.text = "当前榜单暂无数据，请切换其他平台榜单或重试"
+                    emptyView.visibility = View.VISIBLE
+                }
+            } catch (e: Exception) {
+                statusBanner.text = "$label 加载失败：${e.message}"
+                emptyView.text = "$label 加载失败：${e.message}\n请确认电脑端 LibreTV 已更新重启，或切换其他平台榜单"
+                emptyView.visibility = View.VISIBLE
+            } finally {
+                progressBar.visibility = View.GONE
             }
         }
     }

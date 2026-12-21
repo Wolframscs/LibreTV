@@ -106,6 +106,27 @@ object LibreTvApi {
         }
     }
 
+    /** 拉取影视热榜（腾讯/爱奇艺/优酷/芒果TV/豆瓣周榜/百度热播剧） */
+    suspend fun fetchHotList(
+        serverUrl: String,
+        listId: String
+    ): List<DoubanItem> = withContext(Dispatchers.IO) {
+        val encId = URLEncoder.encode(listId, "UTF-8")
+        val url = "${serverUrl.trimEnd('/')}/api/hot-list?id=$encId"
+        val json = getJson(url)
+        val arr = json.optJSONArray("items") ?: JSONArray()
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            DoubanItem(
+                id = o.optString("id"),
+                title = o.optString("title"),
+                cover = o.optString("cover"),
+                rating = o.optString("rating"),
+                isTv = o.optBoolean("isTv", true)
+            )
+        }
+    }
+
     /** 跨所有点播源聚合搜索 */
     suspend fun search(
         serverUrl: String,
