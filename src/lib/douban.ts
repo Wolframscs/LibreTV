@@ -32,11 +32,13 @@ export async function fetchDoubanRecommend(
   pageStart: number,
   pageSize: number
 ): Promise<DoubanItem[]> {
-  const cacheKey = `douban:${type}:${tag}:${pageStart}:${pageSize}`;
+  // 豆瓣剧集接口的动漫标签固定为「日本动画」，电影接口为「动画」；兼容客户端传入「动漫」
+  const normalizedTag = tag === '动漫' ? (type === 'tv' ? '日本动画' : '动画') : tag;
+  const cacheKey = `douban:${type}:${normalizedTag}:${pageStart}:${pageSize}`;
   const cached = getCache<DoubanItem[]>(cacheKey);
   if (cached) return cached;
 
-  const target = `${DOUBAN_API}?type=${type}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=${pageSize}&page_start=${pageStart}`;
+  const target = `${DOUBAN_API}?type=${type}&tag=${encodeURIComponent(normalizedTag)}&sort=recommend&page_limit=${pageSize}&page_start=${pageStart}`;
 
   let raw: DoubanRawSubject[] | undefined;
 

@@ -437,7 +437,7 @@ class MainActivity : AppCompatActivity() {
         val (type, tag) = when (tab) {
             Tab.MOVIE -> "movie" to "热门"
             Tab.TV -> "tv" to "热门"
-            Tab.ANIME -> "tv" to "动漫"
+            Tab.ANIME -> "tv" to "日本动画"
             Tab.VARIETY -> "tv" to "综艺"
             else -> "movie" to "热门"
         }
