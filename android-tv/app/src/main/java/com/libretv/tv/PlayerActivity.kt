@@ -67,6 +67,9 @@ class PlayerActivity : AppCompatActivity() {
     private var lastBackPressedMs = 0L
     private var outroSkippedForEpisode = false
     private var isUserSeeking = false
+    private var bufferingStartMs = 0L
+    private var isAutoSwitching = false
+    private val failedSourceKeys = HashSet<String>()
 
     private lateinit var playerView: PlayerView
     private lateinit var topBar: LinearLayout
@@ -120,6 +123,17 @@ class PlayerActivity : AppCompatActivity() {
                         outroSkippedForEpisode = true
                         onEpisodeFinished()
                     }
+                }
+
+                // 连续卡顿缓冲超过 12 秒时，自动切换信号最好的可用源
+                if (pref.autoSwitchBestSource &&
+                    !isAutoSwitching &&
+                    bufferingStartMs > 0L &&
+                    p.playbackState == Player.STATE_BUFFERING &&
+                    System.currentTimeMillis() - bufferingStartMs >= 12_000L
+                ) {
+                    bufferingStartMs = 0L
+                    autoSwitchToBestSource("当前源缓冲卡顿")
                 }
             }
             handler.postDelayed(this, 1000L)
@@ -452,9 +466,13 @@ class PlayerActivity : AppCompatActivity() {
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
-                    Player.STATE_BUFFERING -> loadingSpinner.visibility = View.VISIBLE
+                    Player.STATE_BUFFERING -> {
+                        loadingSpinner.visibility = View.VISIBLE
+                        if (bufferingStartMs == 0L) bufferingStartMs = System.currentTimeMillis()
+                    }
                     Player.STATE_READY -> {
                         loadingSpinner.visibility = View.GONE
+                        bufferingStartMs = 0L
                         if (pendingSeekMs > 0L) {
                             val target = pendingSeekMs
                             pendingSeekMs = 0L
@@ -464,6 +482,7 @@ class PlayerActivity : AppCompatActivity() {
                     }
                     Player.STATE_ENDED -> {
                         loadingSpinner.visibility = View.GONE
+                        bufferingStartMs = 0L
                         onEpisodeFinished()
                     }
                     else -> Unit
@@ -486,6 +505,7 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun onPlayerError(error: PlaybackException) {
                 loadingSpinner.visibility = View.GONE
+                bufferingStartMs = 0L
                 val rawUrl = episodes.getOrNull(currentEpisodeIndex) ?: return
                 if (!usedProxyForCurrent && !LocalStore.isStandaloneMode(this@PlayerActivity)) {
                     // 服务端模式下直连失败自动改走电脑局域网代理 /api/proxy 兜底
@@ -497,6 +517,8 @@ class PlayerActivity : AppCompatActivity() {
                     exo.setMediaItem(MediaItem.fromUri(proxied))
                     exo.prepare()
                     exo.playWhenReady = true
+                } else if (LocalStore.getPlayerPrefs(this@PlayerActivity).autoSwitchBestSource && !isAutoSwitching) {
+                    autoSwitchToBestSource("当前源播放异常")
                 } else {
                     showCenterHint("当前源播放失败，按 ↓ 键点「换源」")
                     Toast.makeText(this@PlayerActivity, "播放失败：${error.errorCodeName}，请点击底部「换源」", Toast.LENGTH_LONG).show()
@@ -910,12 +932,14 @@ class PlayerActivity : AppCompatActivity() {
 
                 val labels = matched.map { item ->
                     val tag = if (item.sourceKey == sourceKey && item.vodId == vodId) " [当前]" else ""
+                    val sig = TvUi.formatSignal(item.latencyMs)
+                    val sigPart = if (sig.isNotBlank()) "  $sig" else ""
                     val info = listOf(item.remarks, item.year).filter { it.isNotBlank() }.joinToString(" · ")
-                    "${item.sourceName}$tag  ${if (info.isNotBlank()) "($info)" else ""}"
+                    "${item.sourceName}$tag$sigPart${if (info.isNotBlank()) "  ($info)" else ""}"
                 }.toTypedArray()
 
                 AlertDialog.Builder(this@PlayerActivity)
-                    .setTitle("切换播放源")
+                    .setTitle("切换播放源（按信号从优到劣）")
                     .setItems(labels) { _, which ->
                         val picked = matched[which]
                         switchToCandidate(picked, allSources)
@@ -924,6 +948,45 @@ class PlayerActivity : AppCompatActivity() {
                     .show()
             } catch (e: Exception) {
                 Toast.makeText(this@PlayerActivity, "换源搜索失败：${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    /** 播放失败或卡顿超时时，自动搜索并切换到信号最佳的备用源（保留当前播放进度） */
+    private fun autoSwitchToBestSource(reason: String) {
+        if (isAutoSwitching) return
+        isAutoSwitching = true
+        failedSourceKeys.add(sourceKey)
+        showCenterHint("$reason，正在自动测速寻找最佳信号源...")
+
+        scope.launch {
+            try {
+                val allSources = LocalStore.getSources(this@PlayerActivity).ifEmpty {
+                    LibreTvApi.fetchSources(this@PlayerActivity).also { LocalStore.saveSources(this@PlayerActivity, it) }
+                }
+                val hits = LibreTvApi.search(this@PlayerActivity, videoTitle, allSources)
+                val trimmed = videoTitle.trim()
+                val candidates = hits
+                    .filter { it.sourceKey !in failedSourceKeys }
+                    .let { pool ->
+                        pool.filter { it.name.trim() == trimmed || it.name.trim().startsWith(trimmed) }
+                            .ifEmpty { pool }
+                    }
+
+                val best = candidates.firstOrNull()
+                if (best == null) {
+                    showCenterHint("暂无其他可用备用源，可按 ↓ 手动换源")
+                    return@launch
+                }
+
+                val sig = TvUi.formatSignal(best.latencyMs)
+                val sigInfo = if (sig.isNotBlank()) "（$sig）" else ""
+                showCenterHint("已自动切至最佳信号源：${best.sourceName}$sigInfo")
+                switchToCandidate(best, allSources)
+            } catch (e: Exception) {
+                showCenterHint("自动换源失败：${e.message}")
+            } finally {
+                isAutoSwitching = false
             }
         }
     }

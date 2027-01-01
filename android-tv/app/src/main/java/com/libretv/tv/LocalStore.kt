@@ -20,6 +20,7 @@ object LocalStore {
     private const val KEY_FAVORITES = "favorites_v1"
     private const val KEY_SOURCES = "sources_cache_v1"
     private const val KEY_AUTO_NEXT = "pref_auto_next"
+    private const val KEY_AUTO_SWITCH_SOURCE = "pref_auto_switch_source"
     private const val KEY_SPEED = "pref_speed"
     private const val KEY_SKIP_INTRO = "pref_skip_intro"
     private const val KEY_SKIP_OUTRO = "pref_skip_outro"
@@ -202,6 +203,7 @@ object LocalStore {
         val p = prefs(ctx)
         return PlayerPrefs(
             autoPlayNext = p.getBoolean(KEY_AUTO_NEXT, true),
+            autoSwitchBestSource = p.getBoolean(KEY_AUTO_SWITCH_SOURCE, true),
             defaultSpeed = p.getFloat(KEY_SPEED, 1.0f),
             skipIntroSec = p.getInt(KEY_SKIP_INTRO, 0),
             skipOutroSec = p.getInt(KEY_SKIP_OUTRO, 0),
@@ -212,6 +214,7 @@ object LocalStore {
     fun savePlayerPrefs(ctx: Context, pref: PlayerPrefs) {
         prefs(ctx).edit()
             .putBoolean(KEY_AUTO_NEXT, pref.autoPlayNext)
+            .putBoolean(KEY_AUTO_SWITCH_SOURCE, pref.autoSwitchBestSource)
             .putFloat(KEY_SPEED, pref.defaultSpeed)
             .putInt(KEY_SKIP_INTRO, pref.skipIntroSec)
             .putInt(KEY_SKIP_OUTRO, pref.skipOutroSec)

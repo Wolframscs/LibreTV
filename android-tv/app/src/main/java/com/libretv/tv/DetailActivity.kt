@@ -373,12 +373,14 @@ class DetailActivity : AppCompatActivity() {
 
                 val labels = matched.map { item ->
                     val currentTag = if (item.sourceKey == sourceKey && item.vodId == vodId) " [当前]" else ""
+                    val sig = TvUi.formatSignal(item.latencyMs)
+                    val sigPart = if (sig.isNotBlank()) "  $sig" else ""
                     val info = listOf(item.remarks, item.year).filter { it.isNotBlank() }.joinToString(" · ")
-                    "${item.sourceName}$currentTag  ${if (info.isNotBlank()) "($info)" else ""}"
+                    "${item.sourceName}$currentTag$sigPart${if (info.isNotBlank()) "  ($info)" else ""}"
                 }.toTypedArray()
 
                 AlertDialog.Builder(this@DetailActivity)
-                    .setTitle("切换播放源（共 ${matched.size} 个）")
+                    .setTitle("切换播放源（按信号从优到劣 · 共 ${matched.size} 个）")
                     .setItems(labels) { _, which ->
                         val picked = matched[which]
                         sourceKey = picked.sourceKey

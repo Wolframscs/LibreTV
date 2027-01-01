@@ -123,4 +123,13 @@ object TvUi {
         height > 0 -> "${height}P"
         else -> ""
     }
+
+    /** 将响应延迟（毫秒）格式化为直观的信号强度标签 */
+    fun formatSignal(latencyMs: Long): String = when {
+        latencyMs < 0L -> ""
+        latencyMs < 400L -> "🟢 极速 ${latencyMs}ms"
+        latencyMs < 1000L -> "🟡 良好 ${latencyMs}ms"
+        latencyMs < 2500L -> "🟠 较慢 ${String.format("%.1fs", latencyMs / 1000f)}"
+        else -> "🔴 信号差 ${String.format("%.1fs", latencyMs / 1000f)}"
+    }
 }

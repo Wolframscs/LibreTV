@@ -33,6 +33,16 @@ object LibreTvApi {
 
     private data class CacheEntry(val items: List<DoubanItem>, val expireAt: Long)
     private val hotListCache = ConcurrentHashMap<String, CacheEntry>()
+    private val tencentPageContexts = ConcurrentHashMap<String, JSONObject>()
+    private val youkuSessions = ConcurrentHashMap<String, JSONObject>()
+
+    /** 标识哪些榜单支持无限/多页翻页加载 */
+    fun supportsHotListPaging(listId: String): Boolean {
+        return listId.startsWith("tencent_") ||
+            listId.startsWith("iqiyi_") ||
+            listId.startsWith("youku_") ||
+            listId.startsWith("mango_")
+    }
 
     fun normalizeImageUrl(raw: String?): String {
         val t = raw?.trim() ?: return ""
@@ -172,10 +182,13 @@ object LibreTvApi {
         }
     }
 
-    // ==================== 3. 影视热榜（腾爱优芒 + 豆瓣 + 百度） ====================
+    // ==================== 3. 影视热榜（腾爱优芒 + 豆瓣 + 百度，支持分页） ====================
 
-    suspend fun fetchHotList(ctx: Context, listId: String): List<DoubanItem> = withContext(Dispatchers.IO) {
+    suspend fun fetchHotList(ctx: Context, listId: String, page: Int = 1): List<DoubanItem> = withContext(Dispatchers.IO) {
+        if (page > 1 && !supportsHotListPaging(listId)) return@withContext emptyList()
+
         if (!LocalStore.isStandaloneMode(ctx)) {
+            if (page > 1) return@withContext emptyList()
             val serverUrl = LocalStore.getServerUrl(ctx)
             val encId = URLEncoder.encode(listId, "UTF-8")
             val json = JSONObject(httpGet("${serverUrl.trimEnd('/')}/api/hot-list?id=$encId"))
@@ -183,22 +196,23 @@ object LibreTvApi {
         }
 
         val now = System.currentTimeMillis()
-        hotListCache[listId]?.let { cached ->
+        val cacheKey = "$listId:p$page"
+        hotListCache[cacheKey]?.let { cached ->
             if (cached.expireAt > now && cached.items.isNotEmpty()) return@withContext cached.items
         }
 
         val items = when (listId) {
-            "tencent_tv" -> fetchTencentHotDirect("100113", isTv = true)
-            "tencent_movie" -> fetchTencentHotDirect("100173", isTv = false)
-            "tencent_anime" -> fetchTencentHotDirect("100119", isTv = true)
-            "iqiyi_tv" -> fetchIqiyiHotDirect(2, isTv = true)
-            "iqiyi_movie" -> fetchIqiyiHotDirect(1, isTv = false)
-            "iqiyi_anime" -> fetchIqiyiHotDirect(4, isTv = true)
-            "youku_tv" -> fetchYoukuHotDirect("电视剧", isTv = true)
-            "youku_anime" -> fetchYoukuHotDirect("动漫", isTv = true)
-            "mango_tv" -> fetchMangoHotDirect(2, isTv = true)
-            "mango_variety" -> fetchMangoHotDirect(1, isTv = true)
-            "mango_anime" -> fetchMangoHotDirect(50, isTv = true)
+            "tencent_tv" -> fetchTencentHotDirect(listId, "100113", isTv = true, page = page)
+            "tencent_movie" -> fetchTencentHotDirect(listId, "100173", isTv = false, page = page)
+            "tencent_anime" -> fetchTencentHotDirect(listId, "100119", isTv = true, page = page)
+            "iqiyi_tv" -> fetchIqiyiHotDirect(2, isTv = true, page = page)
+            "iqiyi_movie" -> fetchIqiyiHotDirect(1, isTv = false, page = page)
+            "iqiyi_anime" -> fetchIqiyiHotDirect(4, isTv = true, page = page)
+            "youku_tv" -> fetchYoukuHotDirect(listId, "电视剧", isTv = true, page = page)
+            "youku_anime" -> fetchYoukuHotDirect(listId, "动漫", isTv = true, page = page)
+            "mango_tv" -> fetchMangoHotDirect(2, isTv = true, page = page)
+            "mango_variety" -> fetchMangoHotDirect(1, isTv = true, page = page)
+            "mango_anime" -> fetchMangoHotDirect(50, isTv = true, page = page)
             "douban_movie_weekly" -> fetchSixtyDoubanWeekly("movie", isTv = false)
             "douban_tv_chinese" -> fetchSixtyDoubanWeekly("tv_chinese", isTv = true)
             "douban_tv_global" -> fetchSixtyDoubanWeekly("tv_global", isTv = true)
@@ -208,17 +222,26 @@ object LibreTvApi {
             else -> throw IllegalStateException("未知榜单：$listId")
         }
 
-        if (items.isEmpty()) throw IllegalStateException("榜单数据为空")
-        hotListCache[listId] = CacheEntry(items, now + HOT_CACHE_TTL_MS)
+        if (items.isEmpty() && page == 1) throw IllegalStateException("榜单数据为空")
+        if (items.isNotEmpty()) {
+            hotListCache[cacheKey] = CacheEntry(items, now + HOT_CACHE_TTL_MS)
+        }
         items
     }
 
-    private fun fetchTencentHotDirect(channelId: String, isTv: Boolean): List<DoubanItem> {
+    private fun fetchTencentHotDirect(listId: String, channelId: String, isTv: Boolean, page: Int): List<DoubanItem> {
         val items = mutableListOf<DoubanItem>()
         val seen = HashSet<String>()
-        var pageContext = JSONObject().put("page_index", "1")
+        var pageContext = if (page <= 1) {
+            tencentPageContexts.remove(listId)
+            JSONObject().put("page_index", "1")
+        } else {
+            tencentPageContexts[listId] ?: return emptyList()
+        }
 
-        for (page in 0 until 4) {
+        // 每次分页拉取 2 个批次（约 30~40 部），兼顾首屏速度与翻页流畅度
+        val batches = 2
+        for (b in 0 until batches) {
             try {
                 val payload = JSONObject().apply {
                     put("page_params", JSONObject().apply {
@@ -266,7 +289,7 @@ object LibreTvApi {
                             val badge = if ((score.toDoubleOrNull() ?: 0.0) > 0.0) score else p.optString("timelong").trim()
                             items.add(
                                 DoubanItem(
-                                    id = "qq_${p.optString("cid").ifBlank { card.optString("item_id").ifBlank { "${items.size}" } }}",
+                                    id = "qq_${p.optString("cid").ifBlank { card.optString("item_id").ifBlank { "${page}_${items.size}" } }}",
                                     title = title,
                                     cover = cover,
                                     rating = badge,
@@ -277,49 +300,55 @@ object LibreTvApi {
                     }
                 }
                 val nextCtx = data.optJSONObject("next_page_context")
-                if (items.size >= 60 || !data.optBoolean("has_next_page", false) || nextCtx == null) break
+                if (!data.optBoolean("has_next_page", false) || nextCtx == null) {
+                    tencentPageContexts.remove(listId)
+                    break
+                }
                 pageContext = nextCtx
+                tencentPageContexts[listId] = nextCtx
             } catch (e: Exception) {
-                if (page == 0) throw e
+                if (b == 0 && page == 1) throw e
                 break
             }
         }
-        return items.take(60)
+        return items
     }
 
-    private fun fetchIqiyiHotDirect(categoryId: Int, isTv: Boolean): List<DoubanItem> {
+    private fun fetchIqiyiHotDirect(categoryId: Int, isTv: Boolean, page: Int): List<DoubanItem> {
         val items = mutableListOf<DoubanItem>()
         val seen = HashSet<String>()
         val headers = mapOf("Referer" to "https://www.iqiyi.com/")
 
-        runCatching {
-            val body = httpGet("https://mesh.if.iqiyi.com/portal/pcw/rankList/comSecRankList?category_id=$categoryId", headers)
-            val contents = JSONObject(body)
-                .optJSONObject("data")
-                ?.optJSONArray("items")
-                ?.optJSONObject(0)
-                ?.optJSONArray("contents") ?: JSONArray()
-            for (i in 0 until contents.length()) {
-                val o = contents.optJSONObject(i) ?: continue
-                val title = o.optString("title").trim()
-                val cover = normalizeImageUrl(o.optString("img"))
-                if (title.isBlank() || cover.isBlank() || !seen.add(title)) continue
-                val heat = o.optString("mainIndex").trim()
-                items.add(
-                    DoubanItem(
-                        id = "iqiyi_${o.optString("id").ifBlank { o.optString("aid").ifBlank { "$i" } }}",
-                        title = title,
-                        cover = cover,
-                        rating = if (heat.isNotBlank()) "热度$heat" else "",
-                        isTv = isTv
+        if (page <= 1) {
+            runCatching {
+                val body = httpGet("https://mesh.if.iqiyi.com/portal/pcw/rankList/comSecRankList?category_id=$categoryId", headers)
+                val contents = JSONObject(body)
+                    .optJSONObject("data")
+                    ?.optJSONArray("items")
+                    ?.optJSONObject(0)
+                    ?.optJSONArray("contents") ?: JSONArray()
+                for (i in 0 until contents.length()) {
+                    val o = contents.optJSONObject(i) ?: continue
+                    val title = o.optString("title").trim()
+                    val cover = normalizeImageUrl(o.optString("img"))
+                    if (title.isBlank() || cover.isBlank() || !seen.add(title)) continue
+                    val heat = o.optString("mainIndex").trim()
+                    items.add(
+                        DoubanItem(
+                            id = "iqiyi_${o.optString("id").ifBlank { o.optString("aid").ifBlank { "$i" } }}",
+                            title = title,
+                            cover = cover,
+                            rating = if (heat.isNotBlank()) "热度$heat" else "",
+                            isTv = isTv
+                        )
                     )
-                )
+                }
             }
         }
 
         runCatching {
             val body = httpGet(
-                "https://pcw-api.iqiyi.com/search/recommend/list?channel_id=$categoryId&page_id=1&ret_num=48&mode=11",
+                "https://pcw-api.iqiyi.com/search/recommend/list?channel_id=$categoryId&page_id=$page&ret_num=30&mode=11",
                 headers
             )
             val list = JSONObject(body).optJSONObject("data")?.optJSONArray("list") ?: JSONArray()
@@ -339,7 +368,7 @@ object LibreTvApi {
                 }
                 items.add(
                     DoubanItem(
-                        id = "iqiyi_${o.optString("albumId").ifBlank { "${items.size}" }}",
+                        id = "iqiyi_${o.optString("albumId").ifBlank { "${page}_${items.size}" }}",
                         title = title,
                         cover = cover,
                         rating = badge,
@@ -349,85 +378,72 @@ object LibreTvApi {
             }
         }
 
-        if (items.isEmpty()) throw IllegalStateException("爱奇艺热榜获取失败")
-        return items.take(60)
+        if (items.isEmpty() && page == 1) throw IllegalStateException("爱奇艺热榜获取失败")
+        return items
     }
 
-    private fun fetchYoukuHotDirect(typeName: String, isTv: Boolean): List<DoubanItem> {
+    private fun fetchYoukuHotDirect(listId: String, typeName: String, isTv: Boolean, page: Int): List<DoubanItem> {
         val params = URLEncoder.encode(JSONObject().put("type", typeName).put("sort", "7").toString(), "UTF-8")
         val headers = mapOf("Referer" to "https://www.youku.com/category/show/c_97.html")
-        val body1 = httpGet("https://www.youku.com/category/data?params=$params&optionRefresh=1&pageNo=1", headers)
-        val filterData1 = JSONObject(body1).optJSONObject("data")?.optJSONObject("filterData")
+        val url = if (page <= 1) {
+            youkuSessions.remove(listId)
+            "https://www.youku.com/category/data?params=$params&optionRefresh=1&pageNo=1"
+        } else {
+            val session = youkuSessions[listId] ?: return emptyList()
+            val encSess = URLEncoder.encode(session.toString(), "UTF-8")
+            "https://www.youku.com/category/data?session=$encSess&params=$params&pageNo=$page"
+        }
+
+        val body = httpGet(url, headers)
+        val filterData = JSONObject(body).optJSONObject("data")?.optJSONObject("filterData")
+        filterData?.optJSONObject("session")?.let { youkuSessions[listId] = it }
 
         val items = mutableListOf<DoubanItem>()
         val seen = HashSet<String>()
-        fun appendList(arr: JSONArray?) {
-            if (arr == null) return
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val title = o.optString("title").trim()
-                val cover = normalizeImageUrl(o.optString("img"))
-                if (title.isBlank() || cover.isBlank() || !seen.add(title)) continue
-                items.add(
-                    DoubanItem(
-                        id = "youku_${items.size}",
-                        title = title,
-                        cover = cover,
-                        rating = o.optString("summary").trim(),
-                        isTv = isTv
-                    )
+        val arr = filterData?.optJSONArray("listData") ?: JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val title = o.optString("title").trim()
+            val cover = normalizeImageUrl(o.optString("img"))
+            if (title.isBlank() || cover.isBlank() || !seen.add(title)) continue
+            items.add(
+                DoubanItem(
+                    id = "youku_${page}_${items.size}",
+                    title = title,
+                    cover = cover,
+                    rating = o.optString("summary").trim(),
+                    isTv = isTv
                 )
-            }
+            )
         }
-        appendList(filterData1?.optJSONArray("listData"))
-
-        val session = filterData1?.optJSONObject("session")
-        if (session != null) {
-            runCatching {
-                val encSess = URLEncoder.encode(session.toString(), "UTF-8")
-                val body2 = httpGet(
-                    "https://www.youku.com/category/data?session=$encSess&params=$params&pageNo=2",
-                    headers
-                )
-                val list2 = JSONObject(body2)
-                    .optJSONObject("data")
-                    ?.optJSONObject("filterData")
-                    ?.optJSONArray("listData")
-                appendList(list2)
-            }
-        }
-        return items.take(60)
+        return items
     }
 
-    private fun fetchMangoHotDirect(channelId: Int, isTv: Boolean): List<DoubanItem> {
+    private fun fetchMangoHotDirect(channelId: Int, isTv: Boolean, page: Int): List<DoubanItem> {
         val items = mutableListOf<DoubanItem>()
         val seen = HashSet<String>()
         val headers = mapOf("Referer" to "https://www.mgtv.com/")
-        for (pn in 1..2) {
-            runCatching {
-                val url = "https://pianku.api.mgtv.com/rider/list/pcweb/v3?allowedRC=1&platform=pcweb&channelId=$channelId&pn=$pn&pc=30&hudong=1&_support=10000000&kind=a1&area=a1&year=all&chargeInfo=a1&sort=c2"
-                val docs = JSONObject(httpGet(url, headers))
-                    .optJSONObject("data")
-                    ?.optJSONArray("hitDocs") ?: JSONArray()
-                for (i in 0 until docs.length()) {
-                    val o = docs.optJSONObject(i) ?: continue
-                    val title = o.optString("title").trim()
-                    val cover = normalizeImageUrl(o.optString("img"))
-                    if (title.isBlank() || cover.isBlank() || !seen.add(title)) continue
-                    items.add(
-                        DoubanItem(
-                            id = "mango_${o.optString("clipId").ifBlank { "${items.size}" }}",
-                            title = title,
-                            cover = cover,
-                            rating = o.optString("updateInfo").trim(),
-                            isTv = isTv
-                        )
-                    )
-                }
-            }
+        val url = "https://pianku.api.mgtv.com/rider/list/pcweb/v3?allowedRC=1&platform=pcweb&channelId=$channelId&pn=$page&pc=30&hudong=1&_support=10000000&kind=a1&area=a1&year=all&chargeInfo=a1&sort=c2"
+        val docs = JSONObject(httpGet(url, headers))
+            .optJSONObject("data")
+            ?.optJSONArray("hitDocs") ?: JSONArray()
+        for (i in 0 until docs.length()) {
+            val o = docs.optJSONObject(i) ?: continue
+            val title = o.optString("title").trim()
+            val cover = normalizeImageUrl(o.optString("img"))
+            if (title.isBlank() || cover.isBlank() || !seen.add(title)) continue
+            items.add(
+                DoubanItem(
+                    id = "mango_${o.optString("clipId").ifBlank { "${page}_${items.size}" }}",
+                    title = title,
+                    cover = cover,
+                    rating = o.optString("updateInfo").trim(),
+                    isTv = isTv
+                )
+            )
         }
-        if (items.isEmpty()) throw IllegalStateException("芒果TV热榜获取失败")
-        return items.take(60)
+        if (items.isEmpty() && page == 1) throw IllegalStateException("芒果TV热榜获取失败")
+        return items
     }
 
     private fun fetchSixtyJson(path: String): JSONObject {
@@ -535,7 +551,9 @@ object LibreTvApi {
                     runCatching {
                         val sep = if (src.url.contains("?")) "&" else "?"
                         val url = "${src.url}${sep}ac=videolist&wd=$encKw"
+                        val t0 = System.currentTimeMillis()
                         val body = httpGet(url, timeoutMs = SOURCE_TIMEOUT_MS)
+                        val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                         val arr = JSONObject(body).optJSONArray("list") ?: JSONArray()
                         (0 until arr.length()).mapNotNull { i ->
                             val o = arr.optJSONObject(i) ?: return@mapNotNull null
@@ -556,12 +574,32 @@ object LibreTvApi {
                                 year = o.optString("vod_year").trim(),
                                 area = o.optString("vod_area").trim(),
                                 remarks = o.optString("vod_remarks").trim(),
-                                sourceUrl = src.url
+                                sourceUrl = src.url,
+                                latencyMs = elapsed
                             )
                         }
                     }.getOrDefault(emptyList())
                 }
-            }.awaitAll().flatten()
+            }.awaitAll()
+                .flatten()
+                .sortedBy { if (it.latencyMs >= 0L) it.latencyMs else Long.MAX_VALUE }
+        }
+    }
+
+    /** 并发测速所有点播源，返回 key -> 延迟(ms)，失败为 -1L */
+    suspend fun probeSources(sources: List<SourceConfig>): Map<String, Long> = withContext(Dispatchers.IO) {
+        coroutineScope {
+            sources.map { src ->
+                async(Dispatchers.IO) {
+                    val latency = runCatching {
+                        val sep = if (src.url.contains("?")) "&" else "?"
+                        val t0 = System.currentTimeMillis()
+                        httpGet("${src.url}${sep}ac=list&pg=1", timeoutMs = 4_000)
+                        (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                    }.getOrDefault(-1L)
+                    src.key to latency
+                }
+            }.awaitAll().toMap()
         }
     }
 

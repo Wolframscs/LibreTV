@@ -83,6 +83,13 @@ class MainActivity : AppCompatActivity() {
     private var currentTab: Tab = Tab.HOT
     private var currentHotListId: String = "tencent_tv"
     private var currentAnimeListId: String = "tencent_anime"
+    private var activeHotListId: String? = "tencent_tv"
+    private var activeDoubanTab: Tab? = null
+    private var hotListPage: Int = 1
+    private var hotListHasMore: Boolean = true
+    private var doubanHasMore: Boolean = true
+    private var isLoadingMore: Boolean = false
+    private val loadedTitles = HashSet<String>()
     private var lastSearchKeyword: String = ""
     private var doubanPageStart: Int = 0
     private val currentCards = mutableListOf<PosterCard>()
@@ -308,11 +315,24 @@ class MainActivity : AppCompatActivity() {
             if (fontScale >= 1.45f) 2 else 3
         }
         adapter = PosterAdapter(currentCards) { card -> onCardClicked(card) }
+        val gridLayoutManager = GridLayoutManager(this@MainActivity, spanCount)
         recyclerView = RecyclerView(this).apply {
-            layoutManager = GridLayoutManager(this@MainActivity, spanCount)
+            layoutManager = gridLayoutManager
             adapter = this@MainActivity.adapter
             clipToPadding = false
             setPadding(0, TvUi.dp(this@MainActivity, 4), 0, TvUi.dp(this@MainActivity, 24))
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                    if (dy <= 0 || isLoadingMore) return
+                    val total = gridLayoutManager.itemCount
+                    if (total <= 0) return
+                    val lastVisible = gridLayoutManager.findLastVisibleItemPosition()
+                    // 滚动到倒数第 2 行时自动触发下一页加载
+                    if (lastVisible >= total - spanCount * 2) {
+                        triggerAutoNextPage()
+                    }
+                }
+            })
         }
 
         progressBar = ProgressBar(this).apply {
@@ -478,59 +498,114 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadHotListTab(listId: String) {
-        loadJob?.cancel()
-        currentCards.clear()
-        adapter.notifyDataSetChanged()
+    private fun triggerAutoNextPage() {
+        if (isLoadingMore) return
+        val hotId = activeHotListId
+        val dbTab = activeDoubanTab
+        when {
+            hotId != null && hotListHasMore && LibreTvApi.supportsHotListPaging(hotId) -> {
+                loadHotListTab(hotId, append = true)
+            }
+            dbTab != null && doubanHasMore -> {
+                loadDoubanTab(dbTab, append = true)
+            }
+        }
+    }
 
-        val label = hotListOptions.firstOrNull { it.id == listId }?.label ?: "影视热榜"
-        progressBar.visibility = View.VISIBLE
+    private fun loadHotListTab(listId: String, append: Boolean = false) {
+        if (append && (isLoadingMore || !hotListHasMore)) return
+        if (!append) {
+            loadJob?.cancel()
+            activeHotListId = listId
+            activeDoubanTab = null
+            hotListPage = 1
+            hotListHasMore = LibreTvApi.supportsHotListPaging(listId)
+            loadedTitles.clear()
+            currentCards.clear()
+            adapter.notifyDataSetChanged()
+            progressBar.visibility = View.VISIBLE
+        }
+
+        val targetPage = if (append) hotListPage + 1 else 1
+        val label = hotListOptions.firstOrNull { it.id == listId }?.label
+            ?: animeListOptions.firstOrNull { it.id == listId }?.label
+            ?: "影视热榜"
+
+        isLoadingMore = true
         emptyView.visibility = View.GONE
-        statusBanner.text = "🔥 $label · 加载中..."
-        setActionButtons("刷新榜单" to { loadHotListTab(listId) })
+        statusBanner.text = if (append) "🔥 $label · 正在自动加载第 $targetPage 页..." else "🔥 $label · 加载中..."
+        if (LibreTvApi.supportsHotListPaging(listId)) {
+            setActionButtons(
+                "下一页" to { loadHotListTab(listId, append = true) },
+                "刷新" to { loadHotListTab(listId, append = false) }
+            )
+        } else {
+            setActionButtons("刷新榜单" to { loadHotListTab(listId, append = false) })
+        }
 
         loadJob = scope.launch {
             try {
-                val items = LibreTvApi.fetchHotList(this@MainActivity, listId)
-                val cards = items.mapIndexed { idx, item ->
-                    val badge = when {
-                        item.rating.isBlank() -> ""
-                        item.rating.toDoubleOrNull() != null -> "★ ${item.rating}"
-                        else -> item.rating
+                val items = LibreTvApi.fetchHotList(this@MainActivity, listId, page = targetPage)
+                val fresh = items.filter { loadedTitles.add(it.title) }
+                if (fresh.isEmpty()) {
+                    hotListHasMore = false
+                    if (append) {
+                        Toast.makeText(this@MainActivity, "已加载全部内容", Toast.LENGTH_SHORT).show()
                     }
-                    PosterCard(
-                        title = item.title,
-                        cover = LibreTvApi.proxyUrl(this@MainActivity, item.cover),
-                        badgeTopRight = badge,
-                        subtitle = "TOP ${idx + 1} · $label",
-                        doubanItem = item
-                    )
+                } else {
+                    hotListPage = targetPage
+                    val startRank = currentCards.size
+                    val cards = fresh.mapIndexed { idx, item ->
+                        val badge = when {
+                            item.rating.isBlank() -> ""
+                            item.rating.toDoubleOrNull() != null -> "★ ${item.rating}"
+                            else -> item.rating
+                        }
+                        PosterCard(
+                            title = item.title,
+                            cover = LibreTvApi.proxyUrl(this@MainActivity, item.cover),
+                            badgeTopRight = badge,
+                            subtitle = "TOP ${startRank + idx + 1} · $label",
+                            doubanItem = item
+                        )
+                    }
+                    currentCards.addAll(cards)
+                    if (append) adapter.notifyItemRangeInserted(startRank, cards.size)
+                    else adapter.notifyDataSetChanged()
                 }
-                currentCards.addAll(cards)
-                adapter.notifyDataSetChanged()
 
                 val modeTag = if (LocalStore.isStandaloneMode(this@MainActivity)) "单机直连" else "服务端"
-                statusBanner.text = "🔥 $label · 共 ${currentCards.size} 部（$modeTag · ${sources.size} 源）"
+                val pageHint = if (hotListHasMore) " · 向下滑动自动翻页" else " · 已全部加载"
+                statusBanner.text = "🔥 $label · 第 $hotListPage 页 共 ${currentCards.size} 部（$modeTag$pageHint）"
                 if (currentCards.isEmpty()) {
                     emptyView.text = "当前榜单暂无数据，请切换其他平台榜单或重试"
                     emptyView.visibility = View.VISIBLE
                 }
             } catch (e: Exception) {
                 statusBanner.text = "$label 加载失败：${e.message}"
-                emptyView.text = "$label 加载失败：${e.message}\n请检查网络连接，或切换其他平台榜单"
-                emptyView.visibility = View.VISIBLE
+                if (currentCards.isEmpty()) {
+                    emptyView.text = "$label 加载失败：${e.message}\n请检查网络连接，或切换其他平台榜单"
+                    emptyView.visibility = View.VISIBLE
+                }
             } finally {
+                isLoadingMore = false
                 progressBar.visibility = View.GONE
             }
         }
     }
 
     private fun loadDoubanTab(tab: Tab, append: Boolean) {
-        loadJob?.cancel()
+        if (append && (isLoadingMore || !doubanHasMore)) return
         if (!append) {
+            loadJob?.cancel()
+            activeHotListId = null
+            activeDoubanTab = tab
             doubanPageStart = 0
+            doubanHasMore = true
+            loadedTitles.clear()
             currentCards.clear()
             adapter.notifyDataSetChanged()
+            progressBar.visibility = View.VISIBLE
         }
         val (type, tag) = when (tab) {
             Tab.MOVIE -> "movie" to "热门"
@@ -540,30 +615,36 @@ class MainActivity : AppCompatActivity() {
             else -> "movie" to "热门"
         }
 
-        progressBar.visibility = View.VISIBLE
+        isLoadingMore = true
         emptyView.visibility = View.GONE
-        statusBanner.text = "${tab.label} · 加载中..."
-        setActionButtons("加载更多" to { loadDoubanTab(tab, append = true) })
+        statusBanner.text = if (append) "${tab.label} · 正在加载下一页..." else "${tab.label} · 加载中..."
+        setActionButtons("下一页" to { loadDoubanTab(tab, append = true) })
 
         loadJob = scope.launch {
             try {
                 val items = LibreTvApi.fetchDouban(this@MainActivity, type, tag, doubanPageStart, 25)
                 doubanPageStart += items.size
-                val cards = items.map { item ->
-                    PosterCard(
-                        title = item.title,
-                        cover = LibreTvApi.proxyUrl(this@MainActivity, item.cover),
-                        badgeTopRight = if (item.rating.isNotBlank()) "★ ${item.rating}" else "",
-                        subtitle = if (item.isTv) "剧集" else "电影",
-                        doubanItem = item
-                    )
+                val fresh = items.filter { loadedTitles.add(it.title) }
+                if (fresh.isEmpty()) {
+                    doubanHasMore = false
+                } else {
+                    val cards = fresh.map { item ->
+                        PosterCard(
+                            title = item.title,
+                            cover = LibreTvApi.proxyUrl(this@MainActivity, item.cover),
+                            badgeTopRight = if (item.rating.isNotBlank()) "★ ${item.rating}" else "",
+                            subtitle = if (item.isTv) "剧集" else "电影",
+                            doubanItem = item
+                        )
+                    }
+                    val startPos = currentCards.size
+                    currentCards.addAll(cards)
+                    if (append) adapter.notifyItemRangeInserted(startPos, cards.size)
+                    else adapter.notifyDataSetChanged()
                 }
-                val startPos = currentCards.size
-                currentCards.addAll(cards)
-                if (append) adapter.notifyItemRangeInserted(startPos, cards.size)
-                else adapter.notifyDataSetChanged()
 
-                statusBanner.text = "${tab.label} · 已加载 ${currentCards.size} 部（共 ${sources.size} 个可用源）"
+                val moreHint = if (doubanHasMore) " · 向下滑动自动翻页" else " · 已全部加载"
+                statusBanner.text = "${tab.label} · 已加载 ${currentCards.size} 部$moreHint"
                 if (currentCards.isEmpty()) {
                     emptyView.text = "暂无推荐内容，请按「重试」或直接搜索影片"
                     emptyView.visibility = View.VISIBLE
@@ -575,6 +656,7 @@ class MainActivity : AppCompatActivity() {
                     emptyView.visibility = View.VISIBLE
                 }
             } finally {
+                isLoadingMore = false
                 progressBar.visibility = View.GONE
             }
         }
@@ -618,12 +700,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun performSearch(keyword: String) {
         loadJob?.cancel()
+        activeHotListId = null
+        activeDoubanTab = null
         lastSearchKeyword = keyword
         currentCards.clear()
         adapter.notifyDataSetChanged()
         progressBar.visibility = View.VISIBLE
         emptyView.visibility = View.GONE
-        statusBanner.text = "正在聚合搜索「$keyword」..."
+        statusBanner.text = "正在聚合搜索并测速「$keyword」..."
         setActionButtons("重新搜索" to { showSearchDialog() })
 
         loadJob = scope.launch {
@@ -634,17 +718,19 @@ class MainActivity : AppCompatActivity() {
                 }
                 val list = LibreTvApi.search(this@MainActivity, keyword, sources)
                 val cards = list.map { item ->
+                    val sig = TvUi.formatSignal(item.latencyMs)
+                    val badge = if (sig.isNotBlank()) "${item.sourceName} · $sig" else item.sourceName
                     PosterCard(
                         title = item.name,
                         cover = if (item.pic.isNotBlank()) LibreTvApi.proxyUrl(this@MainActivity, item.pic) else "",
-                        badgeTopRight = item.sourceName,
+                        badgeTopRight = badge,
                         subtitle = listOf(item.year, item.remarks).filter { it.isNotBlank() }.joinToString(" · "),
                         searchItem = item
                     )
                 }
                 currentCards.addAll(cards)
                 adapter.notifyDataSetChanged()
-                statusBanner.text = "搜索「$keyword」· 找到 ${cards.size} 条结果"
+                statusBanner.text = "搜索「$keyword」· 共 ${cards.size} 条（已按信号速度从快到慢排序）"
                 if (cards.isEmpty()) {
                     emptyView.text = "未找到「$keyword」相关资源，请换个关键词重试"
                     emptyView.visibility = View.VISIBLE
@@ -661,6 +747,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun showHistoryTab() {
         loadJob?.cancel()
+        activeHotListId = null
+        activeDoubanTab = null
         progressBar.visibility = View.GONE
         val history = LocalStore.getHistory(this)
         currentCards.clear()
@@ -703,6 +791,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun showFavoritesTab() {
         loadJob?.cancel()
+        activeHotListId = null
+        activeDoubanTab = null
         progressBar.visibility = View.GONE
         val favs = LocalStore.getFavorites(this)
         currentCards.clear()
@@ -792,6 +882,10 @@ class MainActivity : AppCompatActivity() {
                 if (best == null) {
                     Toast.makeText(this@MainActivity, "暂未找到「${item.title}」的可用播放源", Toast.LENGTH_LONG).show()
                 } else {
+                    val sig = TvUi.formatSignal(best.latencyMs)
+                    if (sig.isNotBlank()) {
+                        Toast.makeText(this@MainActivity, "已优选信号最佳源：${best.sourceName}（$sig）", Toast.LENGTH_SHORT).show()
+                    }
                     openDetail(
                         sourceKey = best.sourceKey,
                         sourceName = best.sourceName,
@@ -844,7 +938,8 @@ class MainActivity : AppCompatActivity() {
         val items = arrayOf(
             "🔤 字体大小：$fontLabel",
             "🌐 运行模式：${if (standalone) "单机直连（无需电脑）" else "电脑服务端模式"}",
-            "📡 点播源管理（当前 ${sources.size} 个）",
+            "📡 点播源管理与测速（当前 ${sources.size} 个）",
+            "📶 自动切换最佳信号源：${if (pref.autoSwitchBestSource) "开启" else "关闭"}",
             "🖥 服务器地址（仅服务端模式用）：$server",
             "⏭ 自动连播下一集：${if (pref.autoPlayNext) "开启" else "关闭"}",
             "⏩ 默认跳过片头：${if (pref.skipIntroSec > 0) "${pref.skipIntroSec} 秒" else "关闭"}",
@@ -870,13 +965,18 @@ class MainActivity : AppCompatActivity() {
                         bootstrapAndLoad()
                     }
                     2 -> showSourcesManageDialog()
-                    3 -> showServerUrlDialog()
-                    4 -> {
+                    3 -> {
+                        LocalStore.savePlayerPrefs(this, pref.copy(autoSwitchBestSource = !pref.autoSwitchBestSource))
+                        Toast.makeText(this, "已更新自动切源设置", Toast.LENGTH_SHORT).show()
+                        showSettingsDialog()
+                    }
+                    4 -> showServerUrlDialog()
+                    5 -> {
                         LocalStore.savePlayerPrefs(this, pref.copy(autoPlayNext = !pref.autoPlayNext))
                         Toast.makeText(this, "已更新自动连播设置", Toast.LENGTH_SHORT).show()
                         showSettingsDialog()
                     }
-                    5 -> {
+                    6 -> {
                         val options = arrayOf("关闭 (0秒)", "30 秒", "60 秒", "90 秒", "120 秒")
                         val values = intArrayOf(0, 30, 60, 90, 120)
                         AlertDialog.Builder(this)
@@ -886,7 +986,7 @@ class MainActivity : AppCompatActivity() {
                                 showSettingsDialog()
                             }.show()
                     }
-                    6 -> {
+                    7 -> {
                         val options = arrayOf("关闭 (0秒)", "提前 60 秒", "提前 90 秒", "提前 120 秒", "提前 150 秒")
                         val values = intArrayOf(0, 60, 90, 120, 150)
                         AlertDialog.Builder(this)
@@ -896,7 +996,7 @@ class MainActivity : AppCompatActivity() {
                                 showSettingsDialog()
                             }.show()
                     }
-                    7 -> {
+                    8 -> {
                         val options = arrayOf("0.75x", "1.0x（正常）", "1.25x", "1.5x", "2.0x")
                         val values = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
                         AlertDialog.Builder(this)
@@ -906,12 +1006,12 @@ class MainActivity : AppCompatActivity() {
                                 showSettingsDialog()
                             }.show()
                     }
-                    8 -> {
+                    9 -> {
                         LocalStore.clearAllCache(this)
                         Toast.makeText(this, "已清理全部本地缓存", Toast.LENGTH_SHORT).show()
                         showSettingsDialog()
                     }
-                    9 -> {
+                    10 -> {
                         AlertDialog.Builder(this)
                             .setTitle("投影仪缓存存储说明")
                             .setMessage(
@@ -951,32 +1051,56 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSourcesManageDialog() {
-        val names = sources.joinToString("、") { it.name }
         val actions = arrayOf(
+            "📶 一键测速全部点播源（查看实时信号）",
             "➕ 添加自定义点播源（MacCMS 接口）",
-            "♻ 恢复默认 15 个高速点播源",
-            "📋 查看当前已启用源（${sources.size} 个）"
+            "♻ 恢复默认 15 个高速点播源"
         )
         AlertDialog.Builder(this)
-            .setTitle("点播源管理")
+            .setTitle("点播源管理与测速（共 ${sources.size} 个）")
             .setItems(actions) { _, which ->
                 when (which) {
-                    0 -> showAddSourceDialog()
-                    1 -> {
+                    0 -> runSourcesSignalProbe()
+                    1 -> showAddSourceDialog()
+                    2 -> {
                         sources = LocalStore.resetDefaultSources(this)
                         Toast.makeText(this, "已恢复默认 ${sources.size} 个点播源", Toast.LENGTH_SHORT).show()
-                    }
-                    2 -> {
-                        AlertDialog.Builder(this)
-                            .setTitle("当前点播源（共 ${sources.size} 个）")
-                            .setMessage(names.ifBlank { "暂无" })
-                            .setPositiveButton("确定", null)
-                            .show()
                     }
                 }
             }
             .setNegativeButton("关闭", null)
             .show()
+    }
+
+    private fun runSourcesSignalProbe() {
+        Toast.makeText(this, "正在并发测速全部 ${sources.size} 个点播源...", Toast.LENGTH_SHORT).show()
+        progressBar.visibility = View.VISIBLE
+        scope.launch {
+            try {
+                val map = LibreTvApi.probeSources(sources)
+                val sorted = sources.sortedBy { s ->
+                    val ms = map[s.key] ?: -1L
+                    if (ms >= 0L) ms else Long.MAX_VALUE
+                }
+                val report = sorted.joinToString("\n") { s ->
+                    val ms = map[s.key] ?: -1L
+                    val sig = if (ms >= 0L) TvUi.formatSignal(ms) else "🔴 超时/不可用"
+                    "${s.name}：$sig"
+                }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("点播源实时信号排行")
+                    .setMessage(report)
+                    .setPositiveButton("按信号排序保存") { _, _ ->
+                        sources = sorted
+                        LocalStore.saveSources(this@MainActivity, sorted)
+                        Toast.makeText(this@MainActivity, "已按最优信号排序保存", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("关闭", null)
+                    .show()
+            } finally {
+                progressBar.visibility = View.GONE
+            }
+        }
     }
 
     private fun showAddSourceDialog() {

@@ -46,7 +46,9 @@ data class SearchResultItem(
     val year: String = "",
     val area: String = "",
     val remarks: String = "",
-    val sourceUrl: String = ""
+    val sourceUrl: String = "",
+    /** 响应延迟（毫秒），-1 表示未知，越小信号越好 */
+    val latencyMs: Long = -1L
 )
 
 data class VideoInfo(
@@ -153,6 +155,7 @@ data class FavoriteItem(
 
 data class PlayerPrefs(
     val autoPlayNext: Boolean = true,
+    val autoSwitchBestSource: Boolean = true,
     val defaultSpeed: Float = 1.0f,
     val skipIntroSec: Int = 0,
     val skipOutroSec: Int = 0,
