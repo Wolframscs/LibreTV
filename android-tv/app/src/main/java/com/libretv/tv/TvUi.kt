@@ -5,11 +5,12 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.view.View
+import android.widget.ImageView
+import coil.load
 
 /**
  * TV 大屏视觉工具：
- * 统一深色影院主题 + 高对比度蓝色焦点边框 + 焦点平滑缩放动画，
- * 让遥控器方向键移动时一眼就能看清当前选中项。
+ * 统一深色影院主题 + 高对比度蓝色焦点边框 + 焦点平滑缩放动画 + 全局投影仪字号缩放。
  */
 object TvUi {
     val BG_ROOT = Color.parseColor("#09090B")
@@ -22,7 +23,28 @@ object TvUi {
     val TEXT_SECONDARY = Color.parseColor("#A1A1AA")
     val TEXT_ACCENT = Color.parseColor("#93C5FD")
 
+    private const val BROWSER_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
     fun dp(ctx: Context, value: Int): Int = (value * ctx.resources.displayMetrics.density).toInt()
+
+    /** 根据用户设置的全局字号倍数缩放 SP 字体大小（默认 1.25x 投影仪大字） */
+    fun sp(ctx: Context, baseSp: Float): Float = baseSp * LocalStore.getFontScale(ctx)
+
+    /** 统一加载海报图片：单机模式下自动给豆瓣封面附加 Referer，防止防盗链裂图 */
+    fun loadPoster(imageView: ImageView, url: String) {
+        if (url.isBlank()) {
+            imageView.setImageDrawable(null)
+            return
+        }
+        imageView.load(url) {
+            crossfade(true)
+            addHeader("User-Agent", BROWSER_UA)
+            if (url.contains("doubanio.com", ignoreCase = true)) {
+                addHeader("Referer", "https://movie.douban.com/")
+            }
+        }
+    }
 
     fun roundedBg(
         ctx: Context,

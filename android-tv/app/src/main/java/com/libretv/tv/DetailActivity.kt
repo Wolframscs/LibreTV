@@ -19,7 +19,6 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import coil.load
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -115,7 +114,7 @@ class DetailActivity : AppCompatActivity() {
         titleView = TextView(this).apply {
             text = videoTitle
             setTextColor(TvUi.TEXT_PRIMARY)
-            textSize = 24f
+            textSize = TvUi.sp(this@DetailActivity, 22f)
             setTypeface(null, Typeface.BOLD)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
@@ -123,13 +122,13 @@ class DetailActivity : AppCompatActivity() {
 
         metaView = TextView(this).apply {
             setTextColor(TvUi.TEXT_ACCENT)
-            textSize = 13f
+            textSize = TvUi.sp(this@DetailActivity, 13f)
             setPadding(0, TvUi.dp(this@DetailActivity, 6), 0, TvUi.dp(this@DetailActivity, 8))
         }
 
         descView = TextView(this).apply {
             setTextColor(TvUi.TEXT_SECONDARY)
-            textSize = 13f
+            textSize = TvUi.sp(this@DetailActivity, 13f)
             maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -179,7 +178,7 @@ class DetailActivity : AppCompatActivity() {
         epCountView = TextView(this).apply {
             text = "剧集列表"
             setTextColor(TvUi.TEXT_PRIMARY)
-            textSize = 16f
+            textSize = TvUi.sp(this@DetailActivity, 16f)
             setTypeface(null, Typeface.BOLD)
         }
         progressBar = ProgressBar(this).apply {
@@ -192,7 +191,12 @@ class DetailActivity : AppCompatActivity() {
         ).apply { marginStart = gap })
         root.addView(epHeader)
 
-        val span = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) 8 else 4
+        val fontScale = LocalStore.getFontScale(this)
+        val span = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            if (fontScale >= 1.45f) 6 else 8
+        } else {
+            if (fontScale >= 1.45f) 3 else 4
+        }
         episodeRecycler = RecyclerView(this).apply {
             layoutManager = GridLayoutManager(this@DetailActivity, span)
             clipToPadding = false
@@ -212,7 +216,7 @@ class DetailActivity : AppCompatActivity() {
         return Button(this).apply {
             text = label
             isAllCaps = false
-            textSize = 14f
+            textSize = TvUi.sp(this@DetailActivity, 14f)
             setTextColor(TvUi.TEXT_PRIMARY)
             background = TvUi.tvButtonBg(this@DetailActivity, primary = primary)
             setPadding(TvUi.dp(this@DetailActivity, 16), TvUi.dp(this@DetailActivity, 9), TvUi.dp(this@DetailActivity, 16), TvUi.dp(this@DetailActivity, 9))
@@ -241,9 +245,8 @@ class DetailActivity : AppCompatActivity() {
         favBtn.text = if (isFav) "★ 已收藏" else "⭐ 收藏"
         favBtn.background = TvUi.tvButtonBg(this, active = isFav)
 
-        val server = LocalStore.getServerUrl(this)
         if (videoCover.isNotBlank()) {
-            posterImage.load(LibreTvApi.proxyUrl(server, videoCover)) { crossfade(true) }
+            TvUi.loadPoster(posterImage, LibreTvApi.proxyUrl(this, videoCover))
         }
         metaView.text = listOf(sourceName, videoYear, videoRemarks).filter { it.isNotBlank() }.joinToString(" · ")
     }
@@ -272,7 +275,6 @@ class DetailActivity : AppCompatActivity() {
         epCountView.text = "正在加载剧集..."
         scope.launch {
             try {
-                val server = LocalStore.getServerUrl(this@DetailActivity)
                 val resolvedUrl = sourceUrl.ifBlank {
                     LocalStore.getSources(this@DetailActivity).firstOrNull { it.key == sourceKey }?.url ?: ""
                 }
@@ -280,7 +282,7 @@ class DetailActivity : AppCompatActivity() {
                 sourceUrl = resolvedUrl
 
                 val detail = LibreTvApi.fetchDetail(
-                    server,
+                    this@DetailActivity,
                     vodId,
                     SourceConfig(key = sourceKey, name = sourceName, url = resolvedUrl)
                 )
@@ -292,7 +294,7 @@ class DetailActivity : AppCompatActivity() {
                 }
                 if (info.cover.isNotBlank()) {
                     videoCover = info.cover
-                    posterImage.load(LibreTvApi.proxyUrl(server, videoCover)) { crossfade(true) }
+                    TvUi.loadPoster(posterImage, LibreTvApi.proxyUrl(this@DetailActivity, videoCover))
                 }
                 if (info.year.isNotBlank()) videoYear = info.year
                 if (info.remarks.isNotBlank()) videoRemarks = info.remarks
@@ -320,7 +322,7 @@ class DetailActivity : AppCompatActivity() {
                 val m = TvUi.dp(ctx, 4)
                 val btn = Button(ctx).apply {
                     isAllCaps = false
-                    textSize = 13f
+                    textSize = TvUi.sp(ctx, 13f)
                     setTextColor(TvUi.TEXT_PRIMARY)
                     minHeight = TvUi.dp(ctx, 40)
                     minimumHeight = TvUi.dp(ctx, 40)
@@ -355,11 +357,10 @@ class DetailActivity : AppCompatActivity() {
         Toast.makeText(this, "正在搜索其他可用源...", Toast.LENGTH_SHORT).show()
         scope.launch {
             try {
-                val server = LocalStore.getServerUrl(this@DetailActivity)
                 val allSources = LocalStore.getSources(this@DetailActivity).ifEmpty {
-                    LibreTvApi.fetchSources(server).also { LocalStore.saveSources(this@DetailActivity, it) }
+                    LibreTvApi.fetchSources(this@DetailActivity).also { LocalStore.saveSources(this@DetailActivity, it) }
                 }
-                val hits = LibreTvApi.search(server, videoTitle, allSources)
+                val hits = LibreTvApi.search(this@DetailActivity, videoTitle, allSources)
                 val trimmed = videoTitle.trim()
                 val matched = hits.filter {
                     it.name.trim() == trimmed || it.name.trim().startsWith(trimmed)

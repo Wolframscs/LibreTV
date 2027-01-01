@@ -25,7 +25,6 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import coil.load
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -142,7 +141,7 @@ class MainActivity : AppCompatActivity() {
         val brand = TextView(this).apply {
             text = "LibreTV"
             setTextColor(TvUi.TEXT_PRIMARY)
-            textSize = 22f
+            textSize = TvUi.sp(this@MainActivity, 21f)
             setTypeface(null, Typeface.BOLD)
             setPadding(0, 0, TvUi.dp(this@MainActivity, 18), 0)
         }
@@ -161,7 +160,7 @@ class MainActivity : AppCompatActivity() {
             val btn = Button(this).apply {
                 text = tab.label
                 isAllCaps = false
-                textSize = 14f
+                textSize = TvUi.sp(this@MainActivity, 14f)
                 setTextColor(TvUi.TEXT_PRIMARY)
                 background = TvUi.tvButtonBg(this@MainActivity, active = tab == currentTab)
                 setPadding(TvUi.dp(this@MainActivity, 14), TvUi.dp(this@MainActivity, 8), TvUi.dp(this@MainActivity, 14), TvUi.dp(this@MainActivity, 8))
@@ -194,7 +193,7 @@ class MainActivity : AppCompatActivity() {
             val btn = Button(this).apply {
                 text = opt.label
                 isAllCaps = false
-                textSize = 13f
+                textSize = TvUi.sp(this@MainActivity, 13f)
                 setTextColor(TvUi.TEXT_PRIMARY)
                 background = TvUi.tvButtonBg(this@MainActivity, active = opt.id == currentHotListId)
                 setPadding(
@@ -242,7 +241,7 @@ class MainActivity : AppCompatActivity() {
             val btn = Button(this).apply {
                 text = opt.label
                 isAllCaps = false
-                textSize = 13f
+                textSize = TvUi.sp(this@MainActivity, 13f)
                 setTextColor(TvUi.TEXT_PRIMARY)
                 background = TvUi.tvButtonBg(this@MainActivity, active = opt.id == currentAnimeListId)
                 setPadding(
@@ -289,8 +288,12 @@ class MainActivity : AppCompatActivity() {
         }
         statusBanner = TextView(this).apply {
             setTextColor(TvUi.TEXT_SECONDARY)
-            textSize = 13f
-            text = "正在连接 ${LocalStore.getServerUrl(this@MainActivity)} ..."
+            textSize = TvUi.sp(this@MainActivity, 13f)
+            text = if (LocalStore.isStandaloneMode(this@MainActivity)) {
+                "单机直连模式（无需电脑）· 正在加载热榜..."
+            } else {
+                "正在连接 ${LocalStore.getServerUrl(this@MainActivity)} ..."
+            }
         }
         actionBarRow.addView(statusBanner, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(actionBarRow)
@@ -298,7 +301,12 @@ class MainActivity : AppCompatActivity() {
         // 内容区（海报网格 + 加载中 + 空态）
         val contentFrame = FrameLayout(this)
 
-        val spanCount = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) 5 else 3
+        val fontScale = LocalStore.getFontScale(this)
+        val spanCount = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            if (fontScale >= 1.45f) 4 else 5
+        } else {
+            if (fontScale >= 1.45f) 2 else 3
+        }
         adapter = PosterAdapter(currentCards) { card -> onCardClicked(card) }
         recyclerView = RecyclerView(this).apply {
             layoutManager = GridLayoutManager(this@MainActivity, spanCount)
@@ -313,7 +321,7 @@ class MainActivity : AppCompatActivity() {
 
         emptyView = TextView(this).apply {
             setTextColor(TvUi.TEXT_SECONDARY)
-            textSize = 16f
+            textSize = TvUi.sp(this@MainActivity, 16f)
             gravity = Gravity.CENTER
             visibility = View.GONE
             setPadding(pad, pad, pad, pad)
@@ -377,7 +385,7 @@ class MainActivity : AppCompatActivity() {
             val btn = Button(this).apply {
                 text = label
                 isAllCaps = false
-                textSize = 13f
+                textSize = TvUi.sp(this@MainActivity, 13f)
                 setTextColor(TvUi.TEXT_PRIMARY)
                 background = TvUi.tvButtonBg(this@MainActivity)
                 setPadding(TvUi.dp(this@MainActivity, 12), TvUi.dp(this@MainActivity, 5), TvUi.dp(this@MainActivity, 12), TvUi.dp(this@MainActivity, 5))
@@ -396,9 +404,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun bootstrapAndLoad() {
         scope.launch {
+            if (LocalStore.isStandaloneMode(this@MainActivity)) {
+                sources = LocalStore.getSources(this@MainActivity)
+                statusBanner.text = "单机直连模式（无需电脑）· 共 ${sources.size} 个播放源"
+                loadHotListTab(currentHotListId)
+                return@launch
+            }
             val server = LocalStore.getServerUrl(this@MainActivity)
             try {
-                val remoteSources = LibreTvApi.fetchSources(server)
+                val remoteSources = LibreTvApi.fetchSources(this@MainActivity)
                 if (remoteSources.isNotEmpty()) {
                     sources = remoteSources
                     LocalStore.saveSources(this@MainActivity, remoteSources)
@@ -407,9 +421,13 @@ class MainActivity : AppCompatActivity() {
                 loadHotListTab(currentHotListId)
             } catch (e: Exception) {
                 statusBanner.text = "连接失败：${e.message}"
-                emptyView.text = "无法连接到 LibreTV 服务器（$server）\n${e.message}\n\n请确认电脑已启动 LibreTV-Launcher，或点击右上角「设置」修改地址"
+                emptyView.text = "无法连接到 LibreTV 服务器（$server）\n${e.message}\n\n可切换为「单机直连（无需电脑）」或修改服务器地址"
                 emptyView.visibility = View.VISIBLE
                 setActionButtons(
+                    "切换单机直连" to {
+                        LocalStore.setStandaloneMode(this@MainActivity, true)
+                        bootstrapAndLoad()
+                    },
                     "重试连接" to { bootstrapAndLoad() },
                     "修改地址" to { showServerUrlDialog() }
                 )
@@ -473,8 +491,7 @@ class MainActivity : AppCompatActivity() {
 
         loadJob = scope.launch {
             try {
-                val server = LocalStore.getServerUrl(this@MainActivity)
-                val items = LibreTvApi.fetchHotList(server, listId)
+                val items = LibreTvApi.fetchHotList(this@MainActivity, listId)
                 val cards = items.mapIndexed { idx, item ->
                     val badge = when {
                         item.rating.isBlank() -> ""
@@ -483,7 +500,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     PosterCard(
                         title = item.title,
-                        cover = LibreTvApi.proxyUrl(server, item.cover),
+                        cover = LibreTvApi.proxyUrl(this@MainActivity, item.cover),
                         badgeTopRight = badge,
                         subtitle = "TOP ${idx + 1} · $label",
                         doubanItem = item
@@ -492,14 +509,15 @@ class MainActivity : AppCompatActivity() {
                 currentCards.addAll(cards)
                 adapter.notifyDataSetChanged()
 
-                statusBanner.text = "🔥 $label · 共 ${currentCards.size} 部（点击自动聚合 ${sources.size} 个源播放）"
+                val modeTag = if (LocalStore.isStandaloneMode(this@MainActivity)) "单机直连" else "服务端"
+                statusBanner.text = "🔥 $label · 共 ${currentCards.size} 部（$modeTag · ${sources.size} 源）"
                 if (currentCards.isEmpty()) {
                     emptyView.text = "当前榜单暂无数据，请切换其他平台榜单或重试"
                     emptyView.visibility = View.VISIBLE
                 }
             } catch (e: Exception) {
                 statusBanner.text = "$label 加载失败：${e.message}"
-                emptyView.text = "$label 加载失败：${e.message}\n请确认电脑端 LibreTV 已更新重启，或切换其他平台榜单"
+                emptyView.text = "$label 加载失败：${e.message}\n请检查网络连接，或切换其他平台榜单"
                 emptyView.visibility = View.VISIBLE
             } finally {
                 progressBar.visibility = View.GONE
@@ -529,13 +547,12 @@ class MainActivity : AppCompatActivity() {
 
         loadJob = scope.launch {
             try {
-                val server = LocalStore.getServerUrl(this@MainActivity)
-                val items = LibreTvApi.fetchDouban(server, type, tag, doubanPageStart, 25)
+                val items = LibreTvApi.fetchDouban(this@MainActivity, type, tag, doubanPageStart, 25)
                 doubanPageStart += items.size
                 val cards = items.map { item ->
                     PosterCard(
                         title = item.title,
-                        cover = LibreTvApi.proxyUrl(server, item.cover),
+                        cover = LibreTvApi.proxyUrl(this@MainActivity, item.cover),
                         badgeTopRight = if (item.rating.isNotBlank()) "★ ${item.rating}" else "",
                         subtitle = if (item.isTv) "剧集" else "电影",
                         doubanItem = item
@@ -611,16 +628,15 @@ class MainActivity : AppCompatActivity() {
 
         loadJob = scope.launch {
             try {
-                val server = LocalStore.getServerUrl(this@MainActivity)
                 if (sources.isEmpty()) {
-                    sources = LibreTvApi.fetchSources(server)
+                    sources = LibreTvApi.fetchSources(this@MainActivity)
                     LocalStore.saveSources(this@MainActivity, sources)
                 }
-                val list = LibreTvApi.search(server, keyword, sources)
+                val list = LibreTvApi.search(this@MainActivity, keyword, sources)
                 val cards = list.map { item ->
                     PosterCard(
                         title = item.name,
-                        cover = if (item.pic.isNotBlank()) LibreTvApi.proxyUrl(server, item.pic) else "",
+                        cover = if (item.pic.isNotBlank()) LibreTvApi.proxyUrl(this@MainActivity, item.pic) else "",
                         badgeTopRight = item.sourceName,
                         subtitle = listOf(item.year, item.remarks).filter { it.isNotBlank() }.joinToString(" · "),
                         searchItem = item
@@ -647,7 +663,6 @@ class MainActivity : AppCompatActivity() {
         loadJob?.cancel()
         progressBar.visibility = View.GONE
         val history = LocalStore.getHistory(this)
-        val server = LocalStore.getServerUrl(this)
         currentCards.clear()
         currentCards.addAll(history.map { h ->
             val progressText = buildString {
@@ -657,7 +672,7 @@ class MainActivity : AppCompatActivity() {
             }
             PosterCard(
                 title = h.title,
-                cover = if (h.pic.isNotBlank()) LibreTvApi.proxyUrl(server, h.pic) else "",
+                cover = if (h.pic.isNotBlank()) LibreTvApi.proxyUrl(this, h.pic) else "",
                 badgeTopRight = h.sourceName,
                 subtitle = progressText,
                 historyItem = h
@@ -690,12 +705,11 @@ class MainActivity : AppCompatActivity() {
         loadJob?.cancel()
         progressBar.visibility = View.GONE
         val favs = LocalStore.getFavorites(this)
-        val server = LocalStore.getServerUrl(this)
         currentCards.clear()
         currentCards.addAll(favs.map { f ->
             PosterCard(
                 title = f.title,
-                cover = if (f.pic.isNotBlank()) LibreTvApi.proxyUrl(server, f.pic) else "",
+                cover = if (f.pic.isNotBlank()) LibreTvApi.proxyUrl(this, f.pic) else "",
                 badgeTopRight = f.sourceName,
                 subtitle = listOf(f.year, f.remarks).filter { it.isNotBlank() }.joinToString(" · "),
                 favoriteItem = f
@@ -765,12 +779,11 @@ class MainActivity : AppCompatActivity() {
         progressBar.visibility = View.VISIBLE
         scope.launch {
             try {
-                val server = LocalStore.getServerUrl(this@MainActivity)
                 if (sources.isEmpty()) {
-                    sources = LibreTvApi.fetchSources(server)
+                    sources = LibreTvApi.fetchSources(this@MainActivity)
                     LocalStore.saveSources(this@MainActivity, sources)
                 }
-                val results = LibreTvApi.search(server, item.title, sources)
+                val results = LibreTvApi.search(this@MainActivity, item.title, sources)
                 val trimmed = item.title.trim()
                 val best = results.firstOrNull { it.name.trim() == trimmed }
                     ?: results.firstOrNull { it.name.trim().startsWith(trimmed) }
@@ -824,29 +837,46 @@ class MainActivity : AppCompatActivity() {
     private fun showSettingsDialog() {
         val pref = LocalStore.getPlayerPrefs(this)
         val cacheMb = String.format(Locale.US, "%.1f MB", LocalStore.getCacheSizeBytes(this) / (1024.0 * 1024.0))
+        val standalone = LocalStore.isStandaloneMode(this)
         val server = LocalStore.getServerUrl(this)
+        val fontLabel = LocalStore.getFontScaleLabel(this)
 
         val items = arrayOf(
-            "服务器地址：$server",
-            "自动连播下一集：${if (pref.autoPlayNext) "开启" else "关闭"}",
-            "默认跳过片头：${if (pref.skipIntroSec > 0) "${pref.skipIntroSec} 秒" else "关闭"}",
-            "默认跳过片尾：${if (pref.skipOutroSec > 0) "提前 ${pref.skipOutroSec} 秒切集" else "关闭"}",
-            "默认倍速：${pref.defaultSpeed}x",
-            "清理海报图片缓存（当前占用：$cacheMb）",
-            "关于缓存位置说明"
+            "🔤 字体大小：$fontLabel",
+            "🌐 运行模式：${if (standalone) "单机直连（无需电脑）" else "电脑服务端模式"}",
+            "📡 点播源管理（当前 ${sources.size} 个）",
+            "🖥 服务器地址（仅服务端模式用）：$server",
+            "⏭ 自动连播下一集：${if (pref.autoPlayNext) "开启" else "关闭"}",
+            "⏩ 默认跳过片头：${if (pref.skipIntroSec > 0) "${pref.skipIntroSec} 秒" else "关闭"}",
+            "⏪ 默认跳过片尾：${if (pref.skipOutroSec > 0) "提前 ${pref.skipOutroSec} 秒切集" else "关闭"}",
+            "⚡ 默认倍速：${pref.defaultSpeed}x",
+            "🧹 清理海报图片缓存（当前占用：$cacheMb）",
+            "ℹ 关于缓存位置说明"
         )
 
         AlertDialog.Builder(this)
             .setTitle("LibreTV 设置（v${BuildConfig.VERSION_NAME}）")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showServerUrlDialog()
+                    0 -> showFontScaleDialog()
                     1 -> {
+                        val next = !standalone
+                        LocalStore.setStandaloneMode(this, next)
+                        Toast.makeText(
+                            this,
+                            if (next) "已切换为单机直连模式（无需电脑）" else "已切换为电脑服务端模式",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        bootstrapAndLoad()
+                    }
+                    2 -> showSourcesManageDialog()
+                    3 -> showServerUrlDialog()
+                    4 -> {
                         LocalStore.savePlayerPrefs(this, pref.copy(autoPlayNext = !pref.autoPlayNext))
                         Toast.makeText(this, "已更新自动连播设置", Toast.LENGTH_SHORT).show()
                         showSettingsDialog()
                     }
-                    2 -> {
+                    5 -> {
                         val options = arrayOf("关闭 (0秒)", "30 秒", "60 秒", "90 秒", "120 秒")
                         val values = intArrayOf(0, 30, 60, 90, 120)
                         AlertDialog.Builder(this)
@@ -856,7 +886,7 @@ class MainActivity : AppCompatActivity() {
                                 showSettingsDialog()
                             }.show()
                     }
-                    3 -> {
+                    6 -> {
                         val options = arrayOf("关闭 (0秒)", "提前 60 秒", "提前 90 秒", "提前 120 秒", "提前 150 秒")
                         val values = intArrayOf(0, 60, 90, 120, 150)
                         AlertDialog.Builder(this)
@@ -866,7 +896,7 @@ class MainActivity : AppCompatActivity() {
                                 showSettingsDialog()
                             }.show()
                     }
-                    4 -> {
+                    7 -> {
                         val options = arrayOf("0.75x", "1.0x（正常）", "1.25x", "1.5x", "2.0x")
                         val values = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
                         AlertDialog.Builder(this)
@@ -876,12 +906,12 @@ class MainActivity : AppCompatActivity() {
                                 showSettingsDialog()
                             }.show()
                     }
-                    5 -> {
+                    8 -> {
                         LocalStore.clearAllCache(this)
                         Toast.makeText(this, "已清理全部本地缓存", Toast.LENGTH_SHORT).show()
                         showSettingsDialog()
                     }
-                    6 -> {
+                    9 -> {
                         AlertDialog.Builder(this)
                             .setTitle("投影仪缓存存储说明")
                             .setMessage(
@@ -895,6 +925,90 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun showFontScaleDialog() {
+        val options = arrayOf(
+            "标准 (1.0x) — 手机/近距离观看",
+            "大号 (1.25x) — 投影仪推荐（默认）",
+            "特大 (1.45x) — 远距离客厅大屏",
+            "超大 (1.65x) — 极清大字模式"
+        )
+        val values = floatArrayOf(1.0f, 1.25f, 1.45f, 1.65f)
+        val cur = LocalStore.getFontScale(this)
+        val checked = values.indices.minByOrNull { kotlin.math.abs(values[it] - cur) } ?: 1
+        AlertDialog.Builder(this)
+            .setTitle("选择全局字体大小")
+            .setSingleChoiceItems(options, checked) { dialog, which ->
+                LocalStore.saveFontScale(this, values[which])
+                dialog.dismiss()
+                Toast.makeText(this, "字体大小已切换，立即刷新界面", Toast.LENGTH_SHORT).show()
+                recreate()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showSourcesManageDialog() {
+        val names = sources.joinToString("、") { it.name }
+        val actions = arrayOf(
+            "➕ 添加自定义点播源（MacCMS 接口）",
+            "♻ 恢复默认 15 个高速点播源",
+            "📋 查看当前已启用源（${sources.size} 个）"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("点播源管理")
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> showAddSourceDialog()
+                    1 -> {
+                        sources = LocalStore.resetDefaultSources(this)
+                        Toast.makeText(this, "已恢复默认 ${sources.size} 个点播源", Toast.LENGTH_SHORT).show()
+                    }
+                    2 -> {
+                        AlertDialog.Builder(this)
+                            .setTitle("当前点播源（共 ${sources.size} 个）")
+                            .setMessage(names.ifBlank { "暂无" })
+                            .setPositiveButton("确定", null)
+                            .show()
+                    }
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun showAddSourceDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = TvUi.dp(this@MainActivity, 16)
+            setPadding(p, p, p, 0)
+        }
+        val nameInput = EditText(this).apply {
+            hint = "源名称（例如：测试资源）"
+            setSingleLine(true)
+        }
+        val urlInput = EditText(this).apply {
+            hint = "接口地址（例如：https://xxx/api.php/provide/vod）"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+        }
+        box.addView(nameInput)
+        box.addView(urlInput)
+        AlertDialog.Builder(this)
+            .setTitle("添加自定义点播源")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val url = urlInput.text.toString().trim()
+                if (url.startsWith("http://", true) || url.startsWith("https://", true)) {
+                    sources = LocalStore.addCustomSource(this, nameInput.text.toString(), url)
+                    Toast.makeText(this, "已添加源，当前共 ${sources.size} 个源", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "请输入以 http:// 或 https:// 开头的有效地址", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("取消", null)
             .show()
     }
 
@@ -922,9 +1036,9 @@ class MainActivity : AppCompatActivity() {
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (currentTab != Tab.MOVIE) {
-                onTabClicked(Tab.MOVIE)
-                tabButtons[Tab.MOVIE]?.requestFocus()
+            if (currentTab != Tab.HOT) {
+                onTabClicked(Tab.HOT)
+                tabButtons[Tab.HOT]?.requestFocus()
                 return true
             }
             val now = System.currentTimeMillis()
@@ -978,7 +1092,7 @@ class MainActivity : AppCompatActivity() {
                 setBackgroundColor(Color.parseColor("#27272A"))
             }
             val badge = TextView(ctx).apply {
-                textSize = 11f
+                textSize = TvUi.sp(ctx, 11f)
                 setTextColor(Color.WHITE)
                 background = TvUi.roundedBg(ctx, Color.parseColor("#CC1E3A8A"), radiusDp = 4)
                 setPadding(TvUi.dp(ctx, 6), TvUi.dp(ctx, 2), TvUi.dp(ctx, 6), TvUi.dp(ctx, 2))
@@ -997,7 +1111,7 @@ class MainActivity : AppCompatActivity() {
 
             val title = TextView(ctx).apply {
                 setTextColor(TvUi.TEXT_PRIMARY)
-                textSize = 14f
+                textSize = TvUi.sp(ctx, 14f)
                 setTypeface(null, Typeface.BOLD)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -1006,7 +1120,7 @@ class MainActivity : AppCompatActivity() {
 
             val subtitle = TextView(ctx).apply {
                 setTextColor(TvUi.TEXT_SECONDARY)
-                textSize = 11f
+                textSize = TvUi.sp(ctx, 11f)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(TvUi.dp(ctx, 2), TvUi.dp(ctx, 2), TvUi.dp(ctx, 2), 0)
@@ -1027,13 +1141,7 @@ class MainActivity : AppCompatActivity() {
             holder.badge.text = item.badgeTopRight
             holder.badge.visibility = if (item.badgeTopRight.isBlank()) View.GONE else View.VISIBLE
 
-            if (item.cover.isNotBlank()) {
-                holder.image.load(item.cover) {
-                    crossfade(true)
-                }
-            } else {
-                holder.image.setImageDrawable(null)
-            }
+            TvUi.loadPoster(holder.image, item.cover)
 
             holder.container.setOnClickListener { onClick(item) }
         }

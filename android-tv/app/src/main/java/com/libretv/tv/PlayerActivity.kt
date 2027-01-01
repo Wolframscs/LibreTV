@@ -181,7 +181,7 @@ class PlayerActivity : AppCompatActivity() {
 
         centerHint = TextView(this).apply {
             setTextColor(Color.WHITE)
-            textSize = 18f
+            textSize = TvUi.sp(this@PlayerActivity, 18f)
             setTypeface(null, Typeface.BOLD)
             background = TvUi.roundedBg(this@PlayerActivity, Color.parseColor("#CC09090B"), radiusDp = 10)
             setPadding(
@@ -234,13 +234,13 @@ class PlayerActivity : AppCompatActivity() {
         }
         osdTitle = TextView(this).apply {
             setTextColor(Color.WHITE)
-            textSize = 17f
+            textSize = TvUi.sp(this@PlayerActivity, 17f)
             setTypeface(null, Typeface.BOLD)
             maxLines = 1
         }
         osdMeta = TextView(this).apply {
             setTextColor(TvUi.TEXT_ACCENT)
-            textSize = 12f
+            textSize = TvUi.sp(this@PlayerActivity, 12f)
             gravity = Gravity.END
             setPadding(TvUi.dp(this@PlayerActivity, 12), 0, 0, 0)
         }
@@ -289,7 +289,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         osdTime = TextView(this).apply {
             setTextColor(TvUi.TEXT_SECONDARY)
-            textSize = 12f
+            textSize = TvUi.sp(this@PlayerActivity, 12f)
             setPadding(TvUi.dp(this@PlayerActivity, 10), 0, 0, 0)
         }
         progressRow.addView(osdSeekBar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -378,7 +378,7 @@ class PlayerActivity : AppCompatActivity() {
         val tip = TextView(this).apply {
             text = "遥控器：←/→ 快退/快进15s · ↑/↓ 呼出底部快捷栏（直接切下一集/清晰度/倍速/换源） · OK 确认/暂停"
             setTextColor(Color.parseColor("#71717A"))
-            textSize = 11f
+            textSize = TvUi.sp(this@PlayerActivity, 11f)
             setPadding(0, TvUi.dp(this@PlayerActivity, 5), 0, 0)
         }
 
@@ -414,7 +414,7 @@ class PlayerActivity : AppCompatActivity() {
         return Button(this).apply {
             text = label
             isAllCaps = false
-            textSize = 13f
+            textSize = TvUi.sp(this@PlayerActivity, 13f)
             setTextColor(TvUi.TEXT_PRIMARY)
             background = TvUi.tvButtonBg(this@PlayerActivity, primary = primary)
             setPadding(
@@ -487,13 +487,13 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 loadingSpinner.visibility = View.GONE
                 val rawUrl = episodes.getOrNull(currentEpisodeIndex) ?: return
-                if (!usedProxyForCurrent) {
-                    // 直连失败自动改走电脑局域网代理 /api/proxy 兜底
+                if (!usedProxyForCurrent && !LocalStore.isStandaloneMode(this@PlayerActivity)) {
+                    // 服务端模式下直连失败自动改走电脑局域网代理 /api/proxy 兜底
                     usedProxyForCurrent = true
                     val resumeAt = exo.currentPosition.coerceAtLeast(0L)
                     pendingSeekMs = resumeAt
                     showCenterHint("直连失败，改用电脑代理重试...")
-                    val proxied = LibreTvApi.proxyUrl(LocalStore.getServerUrl(this@PlayerActivity), rawUrl)
+                    val proxied = LibreTvApi.proxyUrl(this@PlayerActivity, rawUrl)
                     exo.setMediaItem(MediaItem.fromUri(proxied))
                     exo.prepare()
                     exo.playWhenReady = true
@@ -894,11 +894,10 @@ class PlayerActivity : AppCompatActivity() {
         showCenterHint("正在搜索其他可用源...")
         scope.launch {
             try {
-                val server = LocalStore.getServerUrl(this@PlayerActivity)
                 val allSources = LocalStore.getSources(this@PlayerActivity).ifEmpty {
-                    LibreTvApi.fetchSources(server).also { LocalStore.saveSources(this@PlayerActivity, it) }
+                    LibreTvApi.fetchSources(this@PlayerActivity).also { LocalStore.saveSources(this@PlayerActivity, it) }
                 }
-                val hits = LibreTvApi.search(server, videoTitle, allSources)
+                val hits = LibreTvApi.search(this@PlayerActivity, videoTitle, allSources)
                 val trimmed = videoTitle.trim()
                 val matched = hits.filter {
                     it.name.trim() == trimmed || it.name.trim().startsWith(trimmed)
@@ -934,12 +933,11 @@ class PlayerActivity : AppCompatActivity() {
         showCenterHint("正在切换到 ${picked.sourceName}...")
         scope.launch {
             try {
-                val server = LocalStore.getServerUrl(this@PlayerActivity)
                 val url = picked.sourceUrl.ifBlank {
                     allSources.firstOrNull { it.key == picked.sourceKey }?.url ?: ""
                 }
                 val detail = LibreTvApi.fetchDetail(
-                    server,
+                    this@PlayerActivity,
                     picked.vodId,
                     SourceConfig(key = picked.sourceKey, name = picked.sourceName, url = url)
                 )

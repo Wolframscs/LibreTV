@@ -6,14 +6,15 @@ import java.io.File
 
 /**
  * 本地持久化存储（SharedPreferences）：
- * - 服务器地址、预置源缓存
- * - 观看历史（最多保留 100 条，含集数与精确断点进度）
- * - 我的收藏（按 源+影片ID 去重）
- * - 播放偏好（倍速、跳过片头/片尾、自动连播、画面比例）
- * - 缓存目录大小统计与一键清理
+ * - 运行模式（默认单机直连，无需电脑；可切换电脑服务端模式）
+ * - 全局字体缩放（默认 1.25x 投影仪大字模式，支持 1.0x / 1.25x / 1.45x / 1.65x）
+ * - 内置 15 个实测高速点播源（支持自定义增删与一键恢复）
+ * - 观看历史、我的收藏、播放偏好、缓存管理
  */
 object LocalStore {
     private const val PREFS_NAME = "libretv_tv_store"
+    private const val KEY_STANDALONE_MODE = "standalone_mode_v1"
+    private const val KEY_FONT_SCALE = "font_scale_v1"
     private const val KEY_SERVER_URL = "server_url"
     private const val KEY_HISTORY = "watch_history_v1"
     private const val KEY_FAVORITES = "favorites_v1"
@@ -25,7 +26,58 @@ object LocalStore {
     private const val KEY_RESIZE_MODE = "pref_resize_mode"
     private const val MAX_HISTORY = 100
 
+    /** 内置 15 个实测可用高速点播源（单机直连模式下开箱即用，无需电脑） */
+    val DEFAULT_SOURCES: List<SourceConfig> = listOf(
+        SourceConfig(key = "ffzy", name = "非凡资源", url = "https://cj.ffzyapi.com/api.php/provide/vod"),
+        SourceConfig(key = "lzzy", name = "量子资源", url = "https://cj.lziapi.com/api.php/provide/vod"),
+        SourceConfig(key = "bfzy", name = "暴风资源", url = "https://bfzyapi.com/api.php/provide/vod"),
+        SourceConfig(key = "wjzy", name = "无尽资源", url = "https://api.wujinapi.me/api.php/provide/vod"),
+        SourceConfig(key = "jszy", name = "极速资源", url = "https://jszyapi.com/api.php/provide/vod"),
+        SourceConfig(key = "gszy", name = "光速资源", url = "https://api.guangsuapi.com/api.php/provide/vod"),
+        SourceConfig(key = "sdzy", name = "闪电资源", url = "https://sdzyapi.com/api.php/provide/vod"),
+        SourceConfig(key = "hnzy", name = "红牛资源", url = "https://www.hongniuzy2.com/api.php/provide/vod"),
+        SourceConfig(key = "ukzy", name = "U酷资源", url = "https://api.ukuapi88.com/api.php/provide/vod"),
+        SourceConfig(key = "ikzy", name = "爱坤资源", url = "https://ikunzyapi.com/api.php/provide/vod"),
+        SourceConfig(key = "mdzy", name = "魔都资源", url = "https://caiji.moduapi.cc/api.php/provide/vod"),
+        SourceConfig(key = "jyzy", name = "金鹰资源", url = "https://jyzyapi.com/api.php/provide/vod"),
+        SourceConfig(key = "hhzy", name = "豪华资源", url = "https://hhzyapi.com/api.php/provide/vod"),
+        SourceConfig(key = "ryzy", name = "如意资源", url = "https://cj.rycjapi.com/api.php/provide/vod"),
+        SourceConfig(key = "z360", name = "360资源", url = "https://360zy.com/api.php/provide/vod")
+    )
+
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    // ==================== 运行模式与全局字号 ====================
+
+    /** 默认开启纯单机直连模式（脱离电脑即可直接使用） */
+    fun isStandaloneMode(ctx: Context): Boolean {
+        return prefs(ctx).getBoolean(KEY_STANDALONE_MODE, true)
+    }
+
+    fun setStandaloneMode(ctx: Context, standalone: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_STANDALONE_MODE, standalone).apply()
+    }
+
+    /** 全局字体缩放比例（默认 1.25x 投影仪大字模式） */
+    fun getFontScale(ctx: Context): Float {
+        return prefs(ctx).getFloat(KEY_FONT_SCALE, 1.25f).coerceIn(0.9f, 2.0f)
+    }
+
+    fun saveFontScale(ctx: Context, scale: Float) {
+        prefs(ctx).edit().putFloat(KEY_FONT_SCALE, scale.coerceIn(0.9f, 2.0f)).apply()
+    }
+
+    fun getFontScaleLabel(ctx: Context): String {
+        val s = getFontScale(ctx)
+        return when {
+            s <= 1.05f -> "标准 (1.0x)"
+            s <= 1.30f -> "大号 (1.25x · 投影仪推荐)"
+            s <= 1.50f -> "特大 (1.45x · 远距离大屏)"
+            else -> "超大 (1.65x · 极清大字)"
+        }
+    }
+
+    // ==================== 服务器地址与点播源 ====================
 
     fun getServerUrl(ctx: Context): String {
         val saved = prefs(ctx).getString(KEY_SERVER_URL, null)?.trim()
@@ -61,11 +113,30 @@ object LocalStore {
     }
 
     fun getSources(ctx: Context): List<SourceConfig> {
-        val raw = prefs(ctx).getString(KEY_SOURCES, null) ?: return emptyList()
-        return runCatching {
+        val raw = prefs(ctx).getString(KEY_SOURCES, null)
+        if (raw.isNullOrBlank()) return DEFAULT_SOURCES
+        val parsed = runCatching {
             val arr = JSONArray(raw)
             (0 until arr.length()).map { SourceConfig.fromJson(arr.getJSONObject(it)) }
+                .filter { it.url.isNotBlank() }
         }.getOrDefault(emptyList())
+        return parsed.ifEmpty { DEFAULT_SOURCES }
+    }
+
+    fun addCustomSource(ctx: Context, name: String, url: String): List<SourceConfig> {
+        val cleanName = name.trim().ifEmpty { "自定义源" }
+        val cleanUrl = url.trim().trimEnd('/')
+        val current = getSources(ctx).toMutableList()
+        current.removeAll { it.url.equals(cleanUrl, ignoreCase = true) }
+        val key = "custom_${System.currentTimeMillis()}"
+        current.add(0, SourceConfig(key = key, name = cleanName, url = cleanUrl))
+        saveSources(ctx, current)
+        return current
+    }
+
+    fun resetDefaultSources(ctx: Context): List<SourceConfig> {
+        saveSources(ctx, DEFAULT_SOURCES)
+        return DEFAULT_SOURCES
     }
 
     // ==================== 观看历史 ====================
